@@ -1,0 +1,14 @@
+p, agent, search.web, call, allow
+p, agent, workspace.read, call, allow
+p, agent, workspace.write, call, allow
+p, agent, artifact.create, call, allow
+p, agent, memory.read, call, allow
+p, agent, memory.write, call, allow
+p, agent, sandbox.exec, call, allow
+p, agent, network.request, call, deny
+p, agent_critical, network.request, call, allow
+p, agent_critical, sandbox.exec, call, allow
+g, goal_manager, agent
+g, researcher, agent
+g, executor, agent
+g, verifier, agent

@@ -1,0 +1,24 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg0: #e8efe6;
+  --bg1: #d7e4d6;
+  --ink: #0f1c14;
+  --moss: #1f4d3a;
+  --amber: #c47b2b;
+}
+
+body {
+  color: var(--ink);
+  background:
+    radial-gradient(1200px 600px at 10% -10%, #cfe0cb 0%, transparent 55%),
+    radial-gradient(900px 500px at 90% 0%, #f0d9b5 0%, transparent 50%),
+    linear-gradient(180deg, var(--bg0), var(--bg1));
+  min-height: 100vh;
+}
+
+.card {
+  @apply rounded-2xl border border-moss/15 bg-white/70 backdrop-blur p-5 shadow-sm;
+}

@@ -1,0 +1,169 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: goalos
+      POSTGRES_PASSWORD: goalos
+      POSTGRES_DB: goalos
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U goalos -d goalos"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  temporal:
+    image: temporalio/auto-setup:1.25.2
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - DB=postgres12
+      - DB_PORT=5432
+      - POSTGRES_USER=goalos
+      - POSTGRES_PWD=goalos
+      - POSTGRES_SEEDS=postgres
+      - DYNAMIC_CONFIG_FILE_PATH=config/dynamicconfig/development-sql.yaml
+    ports:
+      - "7233:7233"
+    volumes:
+      - ./infra/temporal/dynamicconfig:/etc/temporal/config/dynamicconfig
+
+  temporal-ui:
+    image: temporalio/ui:2.31.2
+    depends_on:
+      - temporal
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+      - TEMPORAL_CORS_ORIGINS=http://localhost:3000
+    ports:
+      - "8088:8080"
+
+  langfuse-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: langfuse
+      POSTGRES_PASSWORD: langfuse
+      POSTGRES_DB: langfuse
+    volumes:
+      - langfusedata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U langfuse -d langfuse"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    profiles: ["observability"]
+
+  langfuse:
+    image: langfuse/langfuse:2
+    depends_on:
+      langfuse-db:
+        condition: service_healthy
+    ports:
+      - "3100:3000"
+    environment:
+      DATABASE_URL: postgresql://langfuse:langfuse@langfuse-db:5432/langfuse
+      NEXTAUTH_URL: http://localhost:3100
+      NEXTAUTH_SECRET: goalos-langfuse-secret
+      SALT: goalos-langfuse-salt
+      TELEMETRY_ENABLED: "false"
+      LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES: "false"
+    profiles: ["observability"]
+
+  api:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      GOALOS_DATABASE_URL: postgresql+psycopg://goalos:goalos@postgres:5432/goalos
+      GOALOS_REDIS_URL: redis://redis:6379/0
+      GOALOS_REDIS_ENABLED: "true"
+      GOALOS_SANDBOX_BACKEND: docker
+      GOALOS_TEMPORAL_HOST: temporal:7233
+      GOALOS_TEMPORAL_ENABLED: "true"
+      GOALOS_LANGFUSE_ENABLED: "true"
+      GOALOS_LANGFUSE_HOST: http://langfuse:3000
+      GOALOS_AUTH_REQUIRED: "false"
+      GOALOS_CORS_ORIGINS: '["http://localhost:3000","http://127.0.0.1:3000","*"]'
+    volumes:
+      - ./data:/app/data
+      - ./workspaces:/app/workspaces
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      temporal:
+        condition: service_started
+    command: ["python", "-m", "goalos.services.api.main"]
+
+  worker:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile
+    environment:
+      GOALOS_DATABASE_URL: postgresql+psycopg://goalos:goalos@postgres:5432/goalos
+      GOALOS_REDIS_URL: redis://redis:6379/0
+      GOALOS_REDIS_ENABLED: "true"
+      GOALOS_SANDBOX_BACKEND: docker
+      GOALOS_TEMPORAL_HOST: temporal:7233
+      GOALOS_TEMPORAL_ENABLED: "true"
+    volumes:
+      - ./data:/app/data
+      - ./workspaces:/app/workspaces
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      - api
+      - temporal
+    command: ["python", "-m", "goalos.services.worker.main"]
+
+  temporal-worker:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile
+    environment:
+      GOALOS_DATABASE_URL: postgresql+psycopg://goalos:goalos@postgres:5432/goalos
+      GOALOS_REDIS_URL: redis://redis:6379/0
+      GOALOS_REDIS_ENABLED: "true"
+      GOALOS_TEMPORAL_HOST: temporal:7233
+      GOALOS_TEMPORAL_ENABLED: "true"
+    volumes:
+      - ./data:/app/data
+      - ./workspaces:/app/workspaces
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      - temporal
+      - postgres
+    command: ["python", "-m", "goalos.services.temporal_worker.main"]
+
+  web:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      NEXT_PUBLIC_API_BASE: http://127.0.0.1:8000
+    depends_on:
+      - api
+
+volumes:
+  pgdata:
+  langfusedata:

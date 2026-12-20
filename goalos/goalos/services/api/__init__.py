@@ -1,0 +1,1 @@
+"""GoalOS API service."""
