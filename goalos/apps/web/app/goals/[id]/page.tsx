@@ -57,21 +57,19 @@ function WeeklyPlan({
   const current = Number(study.current_week || 1);
   return (
     <section className="h-[calc(100vh-210px)] min-h-[540px] overflow-y-auto rounded-xl border border-[#E2DDD2] bg-[#FCFBF8] px-5 py-5 shadow-[0_1px_0_rgba(28,25,23,0.06)]">
-      <h2 className="text-[15px] font-medium text-ink">任务清单</h2>
-      <p className="mt-1 max-w-[70ch] text-sm leading-relaxed text-muted">
-        每周一件要完成的事。只核对本周，可以提前。提前核对后，后面各周从提交当天重新排开。过了本周还没核对，结束日记到今天，状态是未完成。
-      </p>
-      {!weeks.length && (
-        <p className="mt-4 text-sm text-muted">任务清单还在生成。稍后再打开；若一直没有，点「生成方案」重试。</p>
-      )}
+      {!weeks.length && <p className="text-sm text-muted">任务清单还在生成。稍后再打开；若一直没有，点「生成方案」重试。</p>}
       {weeks.length > 0 && (
-        <div className="mt-5 overflow-hidden rounded-lg border border-[#E2DDD2] bg-white">
+        <div className="overflow-hidden rounded-lg border border-[#E2DDD2] bg-white">
           <div className="hidden grid-cols-[minmax(0,1.6fr)_11.5rem] bg-[#EFECE4] text-xs font-medium text-ink md:grid">
             <div className="px-3 py-2">每周要求</div>
             <div className="border-l border-[#E2DDD2] px-3 py-2">完成核对</div>
           </div>
           {weeks.map((week) => {
             const requirement = (week.requirements || []).find((item) => item.trim()) || week.acceptance || week.title || "";
+            const steps = requirement
+              .split(/[；;]/)
+              .map((item) => item.trim())
+              .filter(Boolean);
             const label = weekStateLabel(week);
             const canReview = week.index === current && week.status !== "passed";
             return (
@@ -86,7 +84,13 @@ function WeeklyPlan({
                   <div className="mt-0.5 font-mono text-[11px] tabular-nums text-faint">
                     {week.started_on || "—"} 至 {week.due_on || "—"}
                   </div>
-                  <p className="mt-2 text-sm leading-relaxed text-ink/85">{requirement}</p>
+                  <div className="mt-2 space-y-1.5">
+                    {(steps.length ? steps : [requirement]).map((step, index) => (
+                      <p key={`${week.index}-${index}`} className="text-sm leading-relaxed text-ink/85">
+                        {step}
+                      </p>
+                    ))}
+                  </div>
                 </div>
                 <div className="flex flex-col items-start justify-center gap-2 border-t border-[#E2DDD2] px-3 py-3 md:border-l md:border-t-0">
                   <div className="text-xs font-medium text-ink md:hidden">完成核对</div>
@@ -160,6 +164,11 @@ export default function GoalDetailPage() {
   const pauseDisabled = busy || !isActive || waitingApproval;
   const kindZh = kindLabel(goal.kind);
   const displayTitle = longGoalTitle(goal);
+  const studyWeeks = ((goal.life_config?.study || {}) as { weeks?: unknown[] }).weeks;
+  const studyJob = (goal.life_config?.study_job || {}) as { status?: string };
+  const checklistReady = Array.isArray(studyWeeks) && studyWeeks.length > 0;
+  const checklistLocked = goal.kind === "learn_tech" && !checklistReady;
+  const checklistLabel = studyJob.status === "failed" ? "清单生成失败" : "清单生成中";
   const occasion = goal.kind === "trip_plan" || goal.kind === "dining_reco";
   const plan = (goal.life_config?.plan || {}) as { body?: string; unread?: boolean };
   const hasPlan = Boolean((plan.body || "").trim());
@@ -297,8 +306,20 @@ export default function GoalDetailPage() {
             </Button>
           </div>
           {goal.kind === "learn_tech" && (
-            <button type="button" className={tactileClass} onClick={() => setShowWeeks((v) => !v)}>
-              {showWeeks ? "收起任务清单" : "任务清单"}
+            <button
+              type="button"
+              disabled={checklistLocked}
+              title={checklistLocked ? (studyJob.status === "failed" ? "清单没有生成出来" : "任务清单生成中") : undefined}
+              className={
+                checklistLocked
+                  ? "inline-flex h-8 cursor-default items-center rounded-md border border-[#DDD8CC] bg-[#EFECE4] px-3 text-[13px] font-medium text-faint"
+                  : tactileClass
+              }
+              onClick={() => {
+                if (!checklistLocked) setShowWeeks((v) => !v);
+              }}
+            >
+              {checklistLocked ? checklistLabel : showWeeks ? "收起任务清单" : "任务清单"}
             </button>
           )}
           <Link href={`/goals/${goal.id}/edit`} prefetch className={tactileClass}>
@@ -376,7 +397,7 @@ export default function GoalDetailPage() {
         </Card>
       )}
 
-      {goal.kind === "learn_tech" && showWeeks ? (
+      {goal.kind === "learn_tech" && showWeeks && checklistReady ? (
         <WeeklyPlan
           goal={goal}
           busy={busy}

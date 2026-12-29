@@ -24,6 +24,7 @@ from goalos.life_goals.learn_pipeline import (
     merge_progress,
     normalize_week_points,
     normalize_week_specs,
+    evidence_queries,
     open_focus,
     phrase_for_goal,
     plan_is_thin,
@@ -200,8 +201,9 @@ def test_learn_review_shifts_following_weeks_from_submit_day():
     assert on_time["weeks"][0]["outcome"] == "done"
     assert phrase_for_goal("学一门技术agent") == ("学技术", "学agent")
     assert phrase_for_goal("减肥10kg") == ("减肥", "减肥10kg")
-    assert long_goal_title({"title_phrase": "学PostgreSQL", "week_count": 8}) == "8周 (学PostgreSQL)"
-    assert long_goal_title({"goal_text": "减肥10kg", "week_count": 12}) == "12周 (减肥10kg)"
+    assert long_goal_title({"title_phrase": "学PostgreSQL", "week_count": 8}) == "8周学PostgreSQL"
+    assert long_goal_title({"goal_text": "减肥10kg", "week_count": 12}) == "12周减肥10kg"
+    assert long_goal_title({"title_phrase": "(学Agent开发)", "week_count": 4}) == "4周学Agent开发"
     assert plan_is_thin(study) is True
     evidence = "官方文档 https://www.postgresql.org/docs/current/tutorial.html"
     specs = normalize_week_specs(
@@ -209,13 +211,18 @@ def test_learn_review_shifts_following_weeks_from_submit_day():
             "weeks": [
                 {
                     "title": "第1周 安装并连上",
-                    "requirements": ["用官方包启动数据库并执行 SELECT version()。", "新建业务库和专用用户后再连一次。"],
+                    "requirements": [
+                        "用官方安装包启动 PostgreSQL，创建业务库 app 和专用用户 app_user，再用该用户连接并执行 SELECT version()，确认返回的版本号与安装包一致。",
+                        "新建业务库和专用用户后再连一次。",
+                    ],
                     "acceptance": "能用专用用户查出版本号。",
                     "sources": ["https://www.postgresql.org/docs/current/tutorial.html", "https://evil.example/no"],
                 },
                 {
                     "title": "写出增删改查",
-                    "requirements": ["建一张业务表并插入三行。", "用 WHERE 和 ORDER BY 各查一次。"],
+                    "requirements": [
+                        "在上周建好的 app 库里创建 orders 表并插入三行订单，用 WHERE 筛出未完成订单，再用 ORDER BY 按金额排序，把查询结果写进脚本并核对行数。"
+                    ],
                     "acceptance": "能独立完成一张表的增删改查。",
                     "sources": [],
                 },
@@ -228,6 +235,21 @@ def test_learn_review_shifts_following_weeks_from_submit_day():
     assert specs[0]["sources"] == ["https://www.postgresql.org/docs/current/tutorial.html"]
     detailed = build_study_plan(goal, today=date(2026, 1, 1), specs=specs)
     assert plan_is_thin(detailed) is False
+    shallow = build_study_plan(
+        goal,
+        today=date(2026, 1, 1),
+        specs=[
+            {
+                "title": "配好环境",
+                "requirements": ["用 Python 3.11 创建 venv，安装 openai SDK，运行脚本打印回复。"],
+                "acceptance": "能看到模型回复。",
+            }
+        ],
+    )
+    assert plan_is_thin(shallow) is True
+    queries = evidence_queries("学技术", "agent")
+    assert any("official documentation" in item for item in queries)
+    assert any("学习路线" in item for item in queries)
     assert "SELECT version" in focus_for_today(detailed, date(2026, 1, 1))
     detailed["weeks"][0]["focuses"] = ["安装数据库", "执行版本查询"]
     assert open_focus(detailed, date(2026, 1, 1)) == "安装数据库"
