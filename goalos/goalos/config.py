@@ -84,11 +84,12 @@ class Settings(BaseSettings):
     langfuse_secret_key: str | None = None
     langfuse_host: str = "https://us.cloud.langfuse.com"
 
-    # 验收：默认强制 JWT
+    # 验收：默认强制 JWT。关闭鉴权时才会创建演示用户，密码至少 8 位。
     jwt_secret: str = "goalos-dev-secret-change-me"
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 60 * 24
     auth_required: bool = True
+    demo_password: str = "goalos-demo"
 
     # 验收栈：Temporal（禁止失败后同步 Run）
     temporal_enabled: bool = True
