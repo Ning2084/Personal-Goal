@@ -20,10 +20,14 @@ from goalos.life_goals.learn_pipeline import (
     build_study_plan,
     focus_for_today,
     long_goal_title,
+    mark_focus_sent,
     merge_progress,
     normalize_week_points,
     normalize_week_specs,
+    open_focus,
+    phrase_for_goal,
     plan_is_thin,
+    roll_open_week,
     submit_day,
     week_needs_review,
 )
@@ -160,33 +164,44 @@ def test_learn_points_come_from_model_payload():
         assert "不足" in str(exc)
 
 
-def test_learn_review_replans_without_marking_passed():
+def test_learn_review_shifts_following_weeks_from_submit_day():
     goal = GoalRow(
         title="学 SQL",
         kind="learn_tech",
         description="",
-        life_config={"preferences": {"tech_name": "SQL", "weekly_hours": 5, "stack_targets": "查询、索引"}},
+        life_config={"preferences": {"tech_name": "SQL", "stack_targets": "查询、索引"}},
     )
     study = build_study_plan(goal, today=date(2026, 1, 1))
     assert len(study["weeks"]) == 8
+    assert study["weeks"][0]["started_on"] == "2026-01-01"
+    assert study["weeks"][1]["started_on"] == "2026-01-08"
+    assert study["weeks"][7]["due_on"] == "2026-02-25"
     assert "查询" in focus_for_today(study, date(2026, 1, 1))
     assert week_needs_review(study, date(2026, 1, 6)) is False
     assert week_needs_review(study, date(2026, 1, 7)) is True
-    failed = apply_review(study, passed=False, note="索引还不会", today=date(2026, 1, 7))
-    week = failed["weeks"][0]
-    assert week["status"] == "pending"
-    assert failed["current_week"] == 1
-    assert week["note"] == "索引还不会"
-    assert week["due_on"] == "2026-01-14"
-    assert failed["weeks"][1]["title"] != "再练：查询"
-    passed = apply_review(failed, passed=True, note="可以了", today=date(2026, 1, 14))
-    assert passed["current_week"] == 2
-    assert passed["weeks"][0]["status"] == "passed"
-    assert passed["weeks"][1]["started_on"] == "2026-01-14"
-    marked = submit_day(passed, date(2026, 1, 14))
-    assert "2026-01-14" in marked["weeks"][1]["day_done"]
-    assert long_goal_title({"goal_theme": "学技术", "tech_name": "PostgreSQL", "week_count": 8}) == "8周学习PostgreSQL"
-    assert long_goal_title({"goal_theme": "减肥", "week_count": 12}) == "12周减肥"
+    rolled = roll_open_week(study, date(2026, 1, 10))
+    assert rolled["weeks"][0]["due_on"] == "2026-01-10"
+    assert rolled["weeks"][0]["outcome"] == "missed"
+    assert rolled["weeks"][1]["started_on"] == "2026-01-08"
+    assert open_focus(rolled, date(2026, 1, 10)) is None
+    late = apply_review(rolled, passed=True, note="可以了", today=date(2026, 1, 10))
+    assert late["current_week"] == 2
+    assert late["weeks"][0]["outcome"] == "late"
+    assert late["weeks"][1]["started_on"] == "2026-01-10"
+    assert late["weeks"][2]["started_on"] == "2026-01-17"
+    marked = submit_day(late, date(2026, 1, 10))
+    assert "2026-01-10" in marked["weeks"][1]["day_done"]
+    early_goal = build_study_plan(goal, today=date(2026, 1, 1))
+    early = apply_review(early_goal, passed=True, today=date(2026, 1, 3))
+    assert early["weeks"][0]["outcome"] == "early"
+    assert early["weeks"][0]["due_on"] == "2026-01-03"
+    assert early["weeks"][1]["started_on"] == "2026-01-03"
+    on_time = apply_review(build_study_plan(goal, today=date(2026, 1, 1)), passed=True, today=date(2026, 1, 7))
+    assert on_time["weeks"][0]["outcome"] == "done"
+    assert phrase_for_goal("学一门技术agent") == ("学技术", "学agent")
+    assert phrase_for_goal("减肥10kg") == ("减肥", "减肥10kg")
+    assert long_goal_title({"title_phrase": "学PostgreSQL", "week_count": 8}) == "8周 (学PostgreSQL)"
+    assert long_goal_title({"goal_text": "减肥10kg", "week_count": 12}) == "12周 (减肥10kg)"
     assert plan_is_thin(study) is True
     evidence = "官方文档 https://www.postgresql.org/docs/current/tutorial.html"
     specs = normalize_week_specs(
@@ -214,7 +229,13 @@ def test_learn_review_replans_without_marking_passed():
     detailed = build_study_plan(goal, today=date(2026, 1, 1), specs=specs)
     assert plan_is_thin(detailed) is False
     assert "SELECT version" in focus_for_today(detailed, date(2026, 1, 1))
-    kept = merge_progress(passed, detailed)
+    detailed["weeks"][0]["focuses"] = ["安装数据库", "执行版本查询"]
+    assert open_focus(detailed, date(2026, 1, 1)) == "安装数据库"
+    assert open_focus(detailed, date(2026, 1, 2)) == "执行版本查询"
+    mark_focus_sent(detailed, "安装数据库")
+    assert open_focus(detailed, date(2026, 1, 1)) is None
+    assert focus_for_today(detailed, date(2026, 1, 8)) == ""
+    kept = merge_progress(late, detailed)
     assert kept["current_week"] == 2
     assert kept["weeks"][0]["status"] == "passed"
-    assert "专用用户" in kept["weeks"][0]["requirements"][1]
+    assert "SELECT" in kept["weeks"][0]["requirements"][0]

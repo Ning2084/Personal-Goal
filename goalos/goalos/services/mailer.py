@@ -27,7 +27,7 @@ def smtp_configured() -> bool:
 
 
 def render_mail_html(text: str, *, title: str = "") -> str:
-    """QQ 邮箱能留下的是内联样式。版式跟记录页同一套纸色、章节和事件序号。"""
+    """QQ 邮箱能留下的是内联样式和表格宽度。正文铺满阅读区，不再居中成窄卡片。"""
     plain = tighten_chapter_spacing(text)
     parts: list[str] = []
     chapter = ""
@@ -48,7 +48,8 @@ def render_mail_html(text: str, *, title: str = "") -> str:
             for item in list_items
         )
         parts.append(
-            f'<div style="margin:6px 0 12px;padding:12px 14px;background:#F7F4EE;border-radius:8px;">{inner}</div>'
+            '<div style="width:100%;margin:6px 0 12px;padding:12px 14px;background:#F7F4EE;'
+            f'border-radius:8px;box-sizing:border-box;">{inner}</div>'
         )
         list_items.clear()
 
@@ -56,8 +57,9 @@ def render_mail_html(text: str, *, title: str = "") -> str:
         if not source_lines:
             return
         parts.append(
-            '<div style="margin:10px 0 8px;padding:8px 12px;background:#F5F2EB;border-radius:6px;'
-            f'font-size:12px;line-height:1.6;color:#5C574E;">{"".join(source_lines)}</div>'
+            '<div style="width:100%;margin:10px 0 8px;padding:8px 12px;background:#F5F2EB;border-radius:6px;'
+            'box-sizing:border-box;font-size:12px;line-height:1.6;color:#5C574E;">'
+            f'{"".join(source_lines)}</div>'
         )
         source_lines.clear()
 
@@ -134,10 +136,15 @@ def render_mail_html(text: str, *, title: str = "") -> str:
             f"{esc(title.strip())}</h1>"
         )
     body = "".join(parts) or f'<p style="font-size:15.5px;line-height:1.85;color:#1F1E1A;">{esc(plain)}</p>'
+    # QQ 网页版会忽略 div 的 max-width，却认表格的 width=100%。外层不再留左右底色边。
     return (
-        "<div style=\"background:#F4F1EA;padding:20px 12px;font-family:'PingFang SC','Microsoft YaHei',sans-serif;color:#1F1E1A;\">"
-        '<div style="max-width:680px;margin:0 auto;background:#FCFBF8;border:1px solid #E2DDD2;border-radius:10px;padding:28px 26px;">'
-        f"{title_html}{body}</div></div>"
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+        '<meta name="viewport" content="width=device-width,initial-scale=1"></head>'
+        '<body style="margin:0;padding:0;width:100%;background:#F4F1EA;">'
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
+        'style="width:100%;min-width:100%;border-collapse:collapse;background:#FCFBF8;">'
+        "<tr><td style=\"padding:24px 28px 36px;font-family:'PingFang SC','Microsoft YaHei',sans-serif;"
+        f'color:#1F1E1A;">{title_html}{body}</td></tr></table></body></html>'
     )
 
 

@@ -22,14 +22,14 @@ export function longGoalTitle(goal: {
   const study = cfg.study as { title?: string } | undefined;
   if (study?.title) return study.title;
   const prefs = (cfg.preferences || {}) as Record<string, unknown>;
-  const theme = String(prefs.goal_theme || "");
-  const subject = String(prefs.tech_name || "").trim();
   const weeks = Number(prefs.week_count || 0);
-  if (!theme && !subject) return goal.title;
   const count = weeks >= 2 ? weeks : 8;
-  if (theme === "减肥") return !subject || subject === "减肥" ? `${count}周减肥` : `${count}周减肥：${subject}`;
-  if (!theme || theme === "学技术") return `${count}周学习${subject || "技术"}`;
-  return `${count}周${subject || theme}`;
+  const phrase = String(prefs.title_phrase || "").trim();
+  if (phrase) return `${count}周 (${phrase})`;
+  if (/\d+周\s*[（(]/.test(goal.title)) return goal.title;
+  const text = String(prefs.goal_text || prefs.tech_name || "").trim();
+  if (!text) return goal.title;
+  return `${count}周 (${text})`;
 }
 
 export function kindLabel(kind: string | null | undefined): string {

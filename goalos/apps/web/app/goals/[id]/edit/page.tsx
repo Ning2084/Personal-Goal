@@ -18,7 +18,7 @@ import {
 } from "@/lib/lifeGoalFields";
 import { statusLabel } from "@/lib/labels";
 
-type FieldValue = string | string[] | number | undefined;
+type FieldValue = string | string[] | number | boolean | undefined;
 type FormValues = Record<string, FieldValue>;
 
 const inputClass = "field w-full";
@@ -196,6 +196,25 @@ function FieldInput({
   );
 }
 
+function DailyFocusRow({ on, onChange }: { on: boolean; onChange: (next: boolean) => void }) {
+  return (
+    <label className="flex items-start gap-3 border-t border-line pt-5">
+      <input
+        type="checkbox"
+        className="mt-1 h-4 w-4 accent-[#1F4E3D]"
+        checked={on}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+      <span>
+        <span className="text-sm font-medium text-ink">每天发送任务重点</span>
+        <span className="mt-1 block text-xs leading-relaxed text-muted">
+          可选。按每周要完成的事，每天发一条新的重点，不重复。这一周超时还没核对就不再发；提前核对完成后，改为发下一周。发到已设置的邮箱。
+        </span>
+      </span>
+    </label>
+  );
+}
+
 function isFilled(v: FieldValue): boolean {
   if (v === undefined || v === "") return false;
   if (Array.isArray(v)) return v.filter((x) => x && x !== "其他").length > 0;
@@ -235,6 +254,10 @@ export default function EditGoalPage() {
         const init: FormValues = { ...prefs };
         delete init.inbox_keep;
         if (g.life_config?.cadence && !init.cadence) init.cadence = String(g.life_config.cadence);
+        if (g.kind === "learn_tech" && !init.goal_text && typeof init.tech_name === "string") {
+          init.goal_text = init.tech_name;
+        }
+        if (init.daily_focus === "开启" || init.daily_focus === "true") init.daily_focus = true;
         if ((g.kind === "media_reco" || g.kind === "novel_reco") && init.reco_count == null) {
           const hot = Number(init.hot_count);
           const niche = Number(init.niche_count);
@@ -269,6 +292,13 @@ export default function EditGoalPage() {
       setError(countError);
       return;
     }
+    if (goal.kind === "learn_tech") {
+      const weeks = Number(values.week_count);
+      if (!Number.isInteger(weeks) || weeks < 2 || weeks > 24) {
+        setError("周数请填 2 到 24 的整数。");
+        return;
+      }
+    }
     const ymd = scheduleYmd.trim();
     if (ymd && !/^\d{4}[.-]\d{1,2}[.-]\d{1,2}$/.test(ymd)) {
       setError("周期时间戳格式应为 2026.12.16 或 2026-12-16");
@@ -279,7 +309,11 @@ export default function EditGoalPage() {
     try {
       const order = [...requiredKeys, ...optionalKeys];
       const description = buildDescription(profile.title_zh, values, order);
-      const preferences = collectPreferences(values, order);
+      const preferences: Record<string, unknown> = {
+        ...((goal.life_config?.preferences || {}) as Record<string, unknown>),
+        ...collectPreferences(values, order),
+      };
+      if (goal.kind === "learn_tech" && values.daily_focus !== true) delete preferences.daily_focus;
       const keptConfig = { ...(goal.life_config || {}) };
       delete keptConfig.inbox_keep;
       const life_config: Record<string, unknown> = {
@@ -373,10 +407,16 @@ export default function EditGoalPage() {
               </label>
             );
           })}
+          {goal.kind === "learn_tech" ? (
+            <DailyFocusRow
+              on={values.daily_focus === true}
+              onChange={(on) => setValues((prev) => ({ ...prev, daily_focus: on ? true : undefined }))}
+            />
+          ) : null}
         </div>
       </section>
 
-      <section className="panel p-6">
+      {goal.kind !== "learn_tech" ? <section className="panel p-6">
         <button
           type="button"
           className="flex w-full items-center justify-between text-left"
@@ -406,7 +446,7 @@ export default function EditGoalPage() {
             })}
           </div>
         )}
-      </section>
+      </section> : null}
 
       {error && <p className="text-sm text-amber">{error}</p>}
       <div className="flex gap-3">

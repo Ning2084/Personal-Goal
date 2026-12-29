@@ -94,9 +94,9 @@ export const FIELD_META: Record<string, FieldMeta> = {
   reco_count: {
     key: "reco_count",
     label: "推荐数量",
-    hint: "不填则不限定条数；填写后本期按这个数量生成",
+    hint: "默认 5 条。不改就按 5 条推荐：不够按实际条数，多了按排名只留前 5 条。不填则不限定条数；填写后本期按这个数量生成，不够按实际，多了按排名截断。",
     control: "number",
-    placeholder: "例如 4",
+    placeholder: "5",
     min: 1,
     max: 20,
   },
@@ -176,11 +176,17 @@ export const FIELD_META: Record<string, FieldMeta> = {
     control: "number",
     placeholder: "例如 8000",
   },
+  goal_text: {
+    key: "goal_text",
+    label: "目标",
+    control: "text",
+    placeholder: "学一门技术agent,减肥10kg",
+  },
   goal_theme: {
     key: "goal_theme",
     label: "目标类型",
     control: "select",
-    options: ["学技术", "减肥", "其他"],
+    options: ["学技术", "减肥", "生活", "其他"],
   },
   tech_name: {
     key: "tech_name",
@@ -194,6 +200,14 @@ export const FIELD_META: Record<string, FieldMeta> = {
     hint: "按周计算",
     control: "number",
     placeholder: "例如 8",
+    min: 2,
+    max: 24,
+  },
+  daily_focus: {
+    key: "daily_focus",
+    label: "每天发送任务重点",
+    hint: "可选。按每周要完成的事，每天发一条新的重点，不重复。这一周超时还没核对就不再发；提前核对完成后，改为发下一周。发到已设置的邮箱。",
+    control: "text",
   },
   weekly_hours: {
     key: "weekly_hours",
@@ -319,18 +333,20 @@ export function fieldMeta(key: string, cadenceOptions?: string[]): FieldMeta {
 /** 把表单值拼成自然语言描述，供后端 DeepSeek parse_goal */
 export function buildDescription(
   titleZh: string,
-  values: Record<string, string | string[] | number | undefined>,
+  values: Record<string, string | string[] | number | boolean | undefined>,
   fieldOrder: string[]
 ): string {
   const parts: string[] = [`任务类型：${titleZh}。`];
   for (const key of fieldOrder) {
     const raw = values[key];
-    if (raw === undefined || raw === "" || (Array.isArray(raw) && !raw.length)) continue;
+    if (raw === undefined || raw === "" || raw === false || (Array.isArray(raw) && !raw.length)) continue;
     const meta = FIELD_META[key] || { label: key };
     let text: string;
     if (Array.isArray(raw)) {
       text = raw.filter((x) => x && x !== "其他").join("、");
       if (!text) continue;
+    } else if (typeof raw === "boolean") {
+      text = "开启";
     } else {
       text = String(raw);
     }
@@ -340,8 +356,8 @@ export function buildDescription(
 }
 
 /** 推荐数量可空；填写时须为 1–20 的整数。 */
-export function invalidRecoCount(raw: string | string[] | number | undefined): string | null {
-  if (raw === undefined || raw === "" || Array.isArray(raw)) return null;
+export function invalidRecoCount(raw: string | string[] | number | boolean | undefined): string | null {
+  if (raw === undefined || raw === "" || raw === false || Array.isArray(raw)) return null;
   const n = typeof raw === "number" ? raw : Number(raw);
   if (!Number.isInteger(n) || n < 1 || n > 20) {
     return "推荐数量请填 1 到 20 的整数，或不填。";
@@ -350,13 +366,13 @@ export function invalidRecoCount(raw: string | string[] | number | undefined): s
 }
 
 export function collectPreferences(
-  values: Record<string, string | string[] | number | undefined>,
+  values: Record<string, string | string[] | number | boolean | undefined>,
   keys: string[]
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const key of keys) {
     const raw = values[key];
-    if (raw === undefined || raw === "" || (Array.isArray(raw) && !raw.length)) continue;
+    if (raw === undefined || raw === "" || raw === false || (Array.isArray(raw) && !raw.length)) continue;
     if (Array.isArray(raw)) {
       const cleaned = raw.filter((x) => x && x !== "其他");
       if (!cleaned.length) continue;

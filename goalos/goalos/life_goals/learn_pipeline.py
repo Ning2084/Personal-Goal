@@ -1,4 +1,4 @@
-"""长期目标：按周排期。学技术、减肥等。每周人工验收，未完成则顺延后续周。"""
+"""长期目标：按周排期。手写目标，由模型判断类型。每周一件交付，只核对本周。"""
 
 from __future__ import annotations
 
@@ -17,32 +17,35 @@ log = logging.getLogger("goalos.learn")
 from goalos.db.models import GoalRow
 
 SH_TZ = ZoneInfo("Asia/Shanghai")
-LEVELS = ("了解", "熟悉", "精通")
-THEMES = ("学技术", "减肥", "其他")
-_LEVEL_ALIASES = {"能独立做": "熟悉", "能讲给别人": "精通"}
+THEMES = ("学技术", "减肥", "生活", "其他")
 
+_TITLE_SYSTEM = """你是 GoalOS 的长期目标命名。根据用户手写的目标判断类型，并给出任务名括号里的短句。
+只输出一个 JSON 对象，不要 Markdown：
+{"theme":"学技术或减肥或生活或其他","phrase":"括号内短句"}
 
-def resolve_level(raw: str | None) -> str:
-    level = _LEVEL_ALIASES.get((raw or "").strip(), (raw or "").strip())
-    return level if level in LEVELS else "了解"
+规则：
+- phrase 会放进「8周 (phrase)」，不要写周数，不要加括号。
+- 学技术：写成「学」加技术名。去掉「一门」「技术」「学习」等套话。例如「学一门技术agent」写成「学agent」。
+- 减肥：写成「减肥」加数量和单位，单位照用户原文保留。例如「减肥10kg」。没有数量就写「减肥」。
+- 生活或其他：用不超过 12 个字的目标本身，不要加「学」。
+- theme 由内容决定。学技术、减肥、作息习惯、阅读等都要区分开。"""
 
-_POINT_SYSTEM = """你是 GoalOS 的长期目标带教。根据目标类型、具体内容、周数和检索摘录，写出可以直接执行的任务清单。
+_POINT_SYSTEM = """你是 GoalOS 的长期目标带教。根据手写目标、周数和检索摘录，写出可以直接执行的任务清单。
 
-学技术时按程度排：
-- 了解：从安装、最小例子和官方文档里的基本操作排起。
-- 熟悉：从能独立完成的缺口排起，写清命令、对象和完成标准。
-- 精通：从设计、排错、边界和取舍排起。
+学技术时从能核对的操作排起：安装、命令、对象、结果。
 减肥时按周写饮食、活动、称重和记录，给出可核对的做法，不要写成技术课。
+生活习惯按周写一个能当天核对的行为。
 
 只输出一个 JSON 对象，不要 Markdown：
-{"weeks":[{"title":"本周题目","requirements":["具体要求1","具体要求2","具体要求3"],"acceptance":"怎样算完成","sources":["https://只从摘录里出现过的链接"]}]}
+{"weeks":[{"title":"本周题目","requirement":"这一周应该完成的一件事","acceptance":"怎样算完成","focuses":["第1天重点","第2天重点","第3天重点","第4天重点","第5天重点","第6天重点","第7天重点"],"sources":["https://只从摘录里出现过的链接"]}]}
 
 要求：
 - weeks 条数与用户给出的周数完全一致，由浅到深，前后衔接。
-- title 是这件事本身，不超过 22 个字，不要写成「第N周」或「学习某某」。
-- 每周 3 到 5 条 requirements。每条是可以做完并核对的要求，写清对象、动作和结果，不超过 80 个字。
-- 禁止空泛句子，例如「学习基础」「了解概念」「继续练习」「第N周学习某某」。
-- acceptance 用一句话写本周验收标准。
+- title 是这件事本身，不超过 22 个字，不要写成「第N周」。
+- 每周只有一条 requirement。写清对象、动作和结果，适当具体，不超过 80 个字。
+- focuses 必须是 7 条，对应这一周的 7 天。每天一条，按 requirement 递进，彼此不能重复，后一天比前一天更进一步。
+- 禁止空泛句子，例如「学习基础」「了解概念」「继续练习」。
+- acceptance 用一句话写本周怎样算完成。
 - sources 只能填写检索摘录里出现过的 http 链接；摘录没有就给空数组。不要编造链接。
 - 检索摘录里的主题、工具和步骤要写进对应周；摘录为空时按该主题的公开常识写具体要求。"""
 
@@ -61,25 +64,96 @@ def week_count_of(prefs: dict[str, Any] | None, default: int = 8) -> int:
     return min(24, max(2, count))
 
 
+def goal_text_of(prefs: dict[str, Any] | None, fallback: str = "") -> str:
+    data = prefs or {}
+    return str(data.get("goal_text") or data.get("tech_name") or fallback or "").strip()[:80]
+
+
+def phrase_for_goal(text: str) -> tuple[str, str]:
+    """模型不可用时，从手写目标里取出类型和括号短句。"""
+    raw = re.sub(r"\s+", "", (text or "").strip())
+    if re.search(r"减肥|减重|减脂", raw):
+        found = re.search(r"(\d+(?:\.\d+)?)(kg|公斤|斤|千克)", raw, re.I)
+        if not found:
+            return "减肥", "减肥"
+        unit = found.group(2)
+        if unit.lower() == "kg":
+            unit = "kg"
+        return "减肥", f"减肥{found.group(1)}{unit}"
+    life = any(word in raw for word in ("早睡", "阅读", "跑步", "习惯", "喝水", "冥想", "戒烟"))
+    name = re.sub(r"^学(习)?(一门)?(技术)?", "", raw).strip("，,。")
+    if life:
+        return "生活", (name or raw or "生活习惯")[:12]
+    return "学技术", f"学{name or '技术'}"[:24]
+
+
 def goal_theme(prefs: dict[str, Any] | None) -> str:
-    theme = str((prefs or {}).get("goal_theme") or "学技术").strip()
-    return theme if theme in THEMES else "学技术"
+    theme = str((prefs or {}).get("goal_theme") or "").strip()
+    if theme in THEMES:
+        return theme
+    return phrase_for_goal(goal_text_of(prefs))[0]
 
 
 def subject_of(prefs: dict[str, Any] | None, fallback: str = "") -> str:
-    return str((prefs or {}).get("tech_name") or fallback or "").strip()[:80]
+    return goal_text_of(prefs, fallback)
+
+
+def _accept_phrase(theme: str, phrase: str, text: str) -> str:
+    cleaned = re.sub(r"\s+", "", phrase or "")
+    cleaned = re.sub(r"^\d+周", "", cleaned).strip("()（）")
+    if theme == "减肥":
+        if "减肥" not in cleaned:
+            return phrase_for_goal(text if "减肥" in text else f"减肥{text}")[1]
+        return cleaned[:24]
+    if theme == "学技术":
+        if not cleaned.startswith("学"):
+            cleaned = f"学{cleaned}"
+        return cleaned[:24] or "学技术"
+    return (cleaned or phrase_for_goal(text)[1])[:24]
 
 
 def long_goal_title(prefs: dict[str, Any] | None, *, fallback: str = "") -> str:
-    """工作台显示名：学技术写成「8周学习PostgreSQL」。"""
-    theme = goal_theme(prefs)
+    """工作台显示名：8周 (学agent) 或 12周 (减肥10kg)。"""
     weeks = week_count_of(prefs)
-    subject = subject_of(prefs, fallback)
-    if theme == "减肥":
-        return f"{weeks}周减肥" if not subject or subject == "减肥" else f"{weeks}周减肥：{subject}"
-    if theme == "学技术":
-        return f"{weeks}周学习{subject or '技术'}"
-    return f"{weeks}周{subject or theme}"
+    phrase = str((prefs or {}).get("title_phrase") or "").strip()
+    if not phrase:
+        phrase = phrase_for_goal(goal_text_of(prefs, fallback))[1]
+    phrase = phrase.strip("()（）") or "长期目标"
+    return f"{weeks}周 ({phrase})"
+
+
+def daily_focus_enabled(prefs: dict[str, Any] | None) -> bool:
+    raw = (prefs or {}).get("daily_focus")
+    if isinstance(raw, str):
+        return raw.strip().lower() in {"1", "true", "yes", "on", "开启", "是"}
+    return bool(raw)
+
+
+async def prepare_long_goal_prefs(prefs: dict[str, Any], client: Any) -> dict[str, Any]:
+    """用手写目标让模型决定类型和任务名短句。失败时用手写内容兜底。"""
+    text = goal_text_of(prefs)
+    theme, phrase = phrase_for_goal(text)
+    try:
+        data = await client.complete_json(
+            _TITLE_SYSTEM,
+            f"周数：{week_count_of(prefs)}\n目标：{text}",
+            temperature=0.1,
+            max_tokens=200,
+        )
+        if isinstance(data, dict):
+            got = str(data.get("theme") or "").strip()
+            if got in THEMES:
+                theme = got
+            phrase = _accept_phrase(theme, str(data.get("phrase") or ""), text)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("long goal title fallback err=%s", exc)
+        phrase = _accept_phrase(theme, phrase, text)
+    out = dict(prefs)
+    out["goal_text"] = text
+    out["tech_name"] = text
+    out["goal_theme"] = theme
+    out["title_phrase"] = phrase
+    return out
 
 
 def _points(text: str, tech: str, count: int) -> list[str]:
@@ -170,13 +244,27 @@ def _clean_line(text: str, limit: int) -> str:
 
 def _requirements_of(raw: Any) -> list[str]:
     items: list[str] = []
+    if isinstance(raw, str):
+        raw = [raw]
     if not isinstance(raw, list):
         return items
     for item in raw:
         line = _clean_line(item if isinstance(item, str) else "", 80)
         if line and line not in items:
             items.append(line)
-    return items[:5]
+    return items[:1]
+
+
+def _focuses_of(raw: Any, requirement: str) -> list[str]:
+    items: list[str] = []
+    if isinstance(raw, list):
+        for item in raw:
+            line = _clean_line(item if isinstance(item, str) else "", 80)
+            if line and line not in items:
+                items.append(line)
+    if not items and requirement:
+        items = [requirement]
+    return items[:7]
 
 
 def _sources_of(raw: Any, evidence: str) -> list[str]:
@@ -200,9 +288,9 @@ def normalize_week_specs(data: dict[str, Any], count: int, evidence: str = "") -
                 continue
             title = _clean_line(item.get("title") or item.get("point") or "", 22)
             title = re.sub(r"^第\s*\d+\s*周[：:\s]*", "", title).strip()
-            requirements = _requirements_of(item.get("requirements") or item.get("tasks"))
+            requirements = _requirements_of(item.get("requirement") or item.get("requirements") or item.get("tasks"))
             acceptance = _clean_line(item.get("acceptance") or item.get("deliverable") or "", 80)
-            if not title or len(requirements) < 2 or title in {row["title"] for row in specs}:
+            if not title or not requirements or title in {row["title"] for row in specs}:
                 continue
             if not acceptance:
                 acceptance = requirements[0]
@@ -211,6 +299,7 @@ def normalize_week_specs(data: dict[str, Any], count: int, evidence: str = "") -
                     "title": title,
                     "requirements": requirements,
                     "acceptance": acceptance,
+                    "focuses": _focuses_of(item.get("focuses"), requirements[0]),
                     "sources": _sources_of(item.get("sources"), evidence),
                 }
             )
@@ -228,7 +317,7 @@ def plan_is_thin(study: dict[str, Any] | None) -> bool:
     for week in weeks:
         requirements = [str(item).strip() for item in (week.get("requirements") or []) if str(item).strip()]
         title = str(week.get("title") or "")
-        if len(requirements) < 2 or _PLACEHOLDER_TITLE.search(title):
+        if not requirements or _PLACEHOLDER_TITLE.search(title):
             weak += 1
     return weak * 2 >= len(weeks)
 
@@ -273,17 +362,12 @@ async def propose_week_specs(goal: GoalRow, client: Any) -> list[dict[str, Any]]
     prefs = _prefs(goal)
     count = week_count_of(prefs)
     tech = subject_of(prefs, str(goal.title or "")) or "这件事"
-    try:
-        hours = max(1, int(float(prefs.get("weekly_hours") or goal.weekly_hours or 5)))
-    except (TypeError, ValueError):
-        hours = 5
-    level = resolve_level(str(prefs.get("current_level") or ""))
     theme = goal_theme(prefs)
     evidence = await gather_plan_evidence(theme, tech)
     data = await client.complete_json(
         _POINT_SYSTEM,
         (
-            f"目标类型：{theme}\n具体内容：{tech}\n周数：{count}\n每周小时数：{hours}\n当前程度：{level}\n"
+            f"目标类型：{theme}\n目标：{tech}\n周数：{count}\n"
             f"检索摘录：\n{evidence or '（这次没有检索到摘录）'}"
         ),
         temperature=0.2,
@@ -300,12 +384,19 @@ async def propose_week_points(goal: GoalRow, client: Any) -> list[str]:
 def _spec_of(point: Any) -> dict[str, Any]:
     if isinstance(point, dict):
         title = _clean_line(point.get("title") or "", 22) or "本周要求"
-        requirements = _requirements_of(point.get("requirements"))
+        requirements = _requirements_of(point.get("requirement") or point.get("requirements"))
         acceptance = _clean_line(point.get("acceptance") or "", 80) or (requirements[0] if requirements else title)
         sources = [url for url in (point.get("sources") or []) if str(url).startswith("http")][:4]
-        return {"title": title, "requirements": requirements, "acceptance": acceptance, "sources": sources}
+        focuses = _focuses_of(point.get("focuses"), requirements[0] if requirements else title)
+        return {
+            "title": title,
+            "requirements": requirements,
+            "acceptance": acceptance,
+            "focuses": focuses,
+            "sources": sources,
+        }
     title = _clean_line(point, 40) or "本周要求"
-    return {"title": title, "requirements": [], "acceptance": title, "sources": []}
+    return {"title": title, "requirements": [], "acceptance": title, "focuses": [title], "sources": []}
 
 
 def build_study_plan(
@@ -319,49 +410,40 @@ def build_study_plan(
     supplied = specs if specs is not None else points
     count = len(supplied) if supplied is not None else week_count_of(prefs)
     tech = subject_of(prefs, str(goal.title or "")) or "这件事"
-    try:
-        hours = max(1, int(float(prefs.get("weekly_hours") or goal.weekly_hours or 5)))
-    except (TypeError, ValueError):
-        hours = 5
-    level = resolve_level(str(prefs.get("current_level") or ""))
     theme = goal_theme(prefs)
     if supplied is None:
         supplied = _points(str(prefs.get("stack_targets") or ""), tech, count)
     supplied = list(supplied)[:count]
-    daily_hours = max(1, round(hours / 5))
     start = today or datetime.now(SH_TZ).date()
     weeks = []
     for i, point in enumerate(supplied, 1):
         spec = _spec_of(point)
         requirements = spec["requirements"]
-        focus_items = requirements or [spec["title"]]
-        days = [
-            f"第{i}周第{d}天：用约 {daily_hours} 小时完成「{focus_items[(d - 1) % len(focus_items)]}」。做完后记下结果。"
-            for d in range(1, 8)
-        ]
+        focuses = spec["focuses"] or requirements or [spec["title"]]
+        days = [f"第{i}周第{d}天：{focuses[d - 1]}" for d in range(1, len(focuses) + 1)]
         week: dict[str, Any] = {
             "index": i,
             "title": spec["title"],
-            "target_level": level,
             "requirements": requirements,
             "acceptance": spec["acceptance"],
+            "focuses": focuses,
             "sources": spec["sources"],
             "deliverable": spec["acceptance"],
             "days": days,
             "status": "pending",
+            "outcome": "",
             "note": "",
             "day_done": [],
+            "sent_focuses": [],
         }
-        if i == 1:
-            _set_span(week, start)
+        _set_span(week, start + timedelta(days=7 * (i - 1)))
+        week["planned_due_on"] = week["due_on"]
         weeks.append(week)
     return {
         "tech": tech,
         "theme": theme,
         "title": long_goal_title(prefs, fallback=tech),
-        "weekly_hours": hours,
         "week_count": len(weeks),
-        "current_level": level,
         "started_on": start.isoformat(),
         "current_week": 1,
         "weeks": weeks,
@@ -378,19 +460,36 @@ def _stored_plan(goal: GoalRow) -> dict[str, Any] | None:
 
 
 def ensure_clocks(study: dict[str, Any]) -> dict[str, Any]:
-    """旧清单没有每周起止日时，只给当前周补上，后面的周等验收通过后再开始。"""
-    weeks = study.get("weeks") or []
+    """每一周都有起止日。缺的周从上一周结束的次日补上，已排好的不改。"""
+    weeks = [week for week in study.get("weeks") or [] if isinstance(week, dict)]
     base = _as_date(study.get("started_on")) or datetime.now(SH_TZ).date()
-    current = int(study.get("current_week") or 1)
+    cursor = base
     for week in weeks:
-        if not isinstance(week, dict):
-            continue
         week.setdefault("day_done", [])
-        index = int(week.get("index") or 0)
-        if index == current and not week.get("started_on"):
-            _set_span(week, base + timedelta(days=7 * (index - 1)))
-        if index < current and week.get("status") == "passed" and not week.get("started_on"):
-            _set_span(week, base + timedelta(days=7 * (index - 1)))
+        week.setdefault("sent_focuses", [])
+        week.setdefault("outcome", "")
+        if week.get("started_on") and week.get("due_on"):
+            if not week.get("planned_due_on"):
+                week["planned_due_on"] = week["due_on"]
+            nxt = _as_date(week.get("due_on"))
+            cursor = (nxt + timedelta(days=1)) if nxt else cursor
+            continue
+        _set_span(week, cursor)
+        week["planned_due_on"] = week["due_on"]
+        cursor = cursor + timedelta(days=7)
+    return study
+
+
+def roll_open_week(study: dict[str, Any], today: date) -> dict[str, Any]:
+    """本周过了原定结束日还没核对：结束日改到今天，状态记为未完成。后面的周先不动。"""
+    study = ensure_clocks(study)
+    week = current_week(study)
+    if not week or week.get("status") == "passed":
+        return study
+    planned = _as_date(week.get("planned_due_on")) or _as_date(week.get("due_on"))
+    if planned and today > planned:
+        week["due_on"] = today.isoformat()
+        week["outcome"] = "missed"
     return study
 
 
@@ -401,7 +500,7 @@ def merge_progress(previous: dict[str, Any], fresh: dict[str, Any]) -> dict[str,
         src = old.get(int(week.get("index") or 0))
         if not src:
             continue
-        for key in ("status", "note", "started_on", "due_on", "day_done"):
+        for key in ("status", "note", "started_on", "due_on", "planned_due_on", "day_done", "outcome", "reviewed_on", "sent_focuses"):
             if src.get(key) not in (None, "", []):
                 week[key] = src[key]
     fresh["current_week"] = int(previous.get("current_week") or fresh.get("current_week") or 1)
@@ -421,18 +520,18 @@ async def ensure_study(goal: GoalRow, client: Any) -> dict[str, Any]:
     """已有具体任务清单则沿用；空泛的占位清单会按检索摘录重写，并保留验收进度。"""
     stored = _stored_plan(goal)
     if stored is not None and not plan_is_thin(stored):
-        return ensure_clocks(stored)
+        return roll_open_week(stored, datetime.now(SH_TZ).date())
     try:
         specs = await propose_week_specs(goal, client)
         fresh = build_study_plan(goal, specs=specs)
     except Exception as exc:  # noqa: BLE001
         log.warning("learn plan skipped goal=%s err=%s", getattr(goal, "id", ""), exc)
         if stored is not None:
-            return ensure_clocks(stored)
+            return roll_open_week(stored, datetime.now(SH_TZ).date())
         raise
     if stored is not None:
         fresh = merge_progress(stored, fresh)
-    return fresh
+    return roll_open_week(fresh, datetime.now(SH_TZ).date())
 
 
 def current_week(study: dict[str, Any]) -> dict[str, Any] | None:
@@ -443,27 +542,59 @@ def current_week(study: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def focus_for_today(study: dict[str, Any], today: date) -> str:
+def open_focus(study: dict[str, Any], today: date) -> str | None:
+    """当天要发的一条重点。超时、已发过、或这一周的重点已经发完，就不再发。"""
     week = current_week(study)
-    if not week:
-        return "学习计划已经结束。"
-    started = _as_date(week.get("started_on")) or _as_date(study.get("started_on")) or today
-    day_in_week = min(6, max(0, (today - started).days))
-    requirements = [str(item) for item in (week.get("requirements") or []) if str(item).strip()]
-    days = week.get("days") or []
+    if not week or week.get("status") == "passed" or week.get("outcome") == "missed":
+        return None
+    started = _as_date(week.get("started_on"))
+    planned = _as_date(week.get("planned_due_on")) or _as_date(week.get("due_on"))
+    if started is None or today < started or (planned is not None and today > planned):
+        return None
+    focuses = [str(item).strip() for item in (week.get("focuses") or []) if str(item).strip()]
+    if not focuses:
+        focuses = [str(item).strip() for item in (week.get("requirements") or []) if str(item).strip()]
+    if not focuses:
+        title = str(week.get("title") or "").strip()
+        focuses = [title] if title else []
+    day_index = (today - started).days
+    if day_index < 0 or day_index >= len(focuses):
+        return None
+    focus = focuses[day_index]
+    sent = [str(item) for item in (week.get("sent_focuses") or [])]
+    if focus in sent:
+        return None
+    return focus
+
+
+def focus_for_today(study: dict[str, Any], today: date) -> str:
+    focus = open_focus(study, today)
+    if not focus:
+        return ""
+    week = current_week(study) or {}
+    requirement = ""
+    requirements = [str(item).strip() for item in (week.get("requirements") or []) if str(item).strip()]
     if requirements:
-        focus = requirements[min(day_in_week, len(requirements) - 1)]
-    elif days:
-        focus = days[min(day_in_week, len(days) - 1)]
-    else:
-        focus = week.get("title")
-    return (
-        f"目标：{study.get('title') or study.get('tech')}\n"
-        f"第 {week.get('index')} 周：{week.get('title')}\n"
-        f"本周验收：{week.get('acceptance') or week.get('deliverable')}\n"
-        f"今日重点：{focus}\n"
-        "每天可以提交今日完成。这一周结束时打开任务清单验收。"
-    )
+        requirement = requirements[0]
+    lines = [
+        f"目标：{study.get('title') or study.get('tech')}",
+        f"第 {week.get('index')} 周：{week.get('title')}",
+    ]
+    if requirement:
+        lines.append(f"本周要完成：{requirement}")
+    lines.append(f"今日重点：{focus}")
+    return "\n".join(lines)
+
+
+def mark_focus_sent(study: dict[str, Any], focus: str) -> dict[str, Any]:
+    week = current_week(study)
+    if not week or not focus:
+        return study
+    sent = [str(item) for item in (week.get("sent_focuses") or [])]
+    if focus not in sent:
+        sent.append(focus)
+    week["sent_focuses"] = sent
+    return study
 
 
 def week_needs_review(study: dict[str, Any], today: date) -> bool:
@@ -500,48 +631,44 @@ def apply_review(
     study: dict[str, Any],
     *,
     passed: bool,
-    note: str,
+    note: str = "",
     today: date | None = None,
     week_index: int | None = None,
 ) -> dict[str, Any]:
-    """验收当前周。完成则下一周从今天起算；未完成则本周和后面的安排顺延 7 天。"""
+    """只核对本周。提前、按期、超时都从提交当天重排后面每一周，一周一个区间。"""
     today = today or datetime.now(SH_TZ).date()
+    study = ensure_clocks(study)
     current = int(study.get("current_week") or 1)
     target = int(week_index or current)
     if target != current:
-        raise ValueError("只能验收当前这一周")
+        raise ValueError("只能核对本周")
+    if not passed:
+        raise ValueError("这一周还没完成。过了结束日会记为未完成，完成后再核对。")
     week = current_week(study)
     if not week:
         return study
-    note = (note or "").strip()[:300]
+    planned = _as_date(week.get("planned_due_on")) or _as_date(week.get("due_on")) or today
+    if today < planned:
+        week["outcome"] = "early"
+    elif today > planned:
+        week["outcome"] = "late"
+    else:
+        week["outcome"] = "done"
+    week["status"] = "passed"
+    week["note"] = (note or "").strip()[:300]
+    week["reviewed_on"] = today.isoformat()
+    week["due_on"] = today.isoformat()
+    cursor = today
     weeks: list[dict[str, Any]] = list(study.get("weeks") or [])
-    if passed:
-        week["status"] = "passed"
-        week["note"] = note
-        nxt = current + 1
-        study["current_week"] = nxt
-        for item in weeks:
-            if int(item.get("index") or 0) == nxt:
-                _set_span(item, today)
-                item["status"] = "pending"
-        study["weeks"] = weeks
-        return study
-    week["status"] = "pending"
-    week["note"] = note or "本周未完成"
-    due = _as_date(week.get("due_on"))
-    if due is None:
-        started = _as_date(week.get("started_on")) or today
-        due = started + timedelta(days=6)
-    week["due_on"] = (due + timedelta(days=7)).isoformat()
     for item in weeks:
         if int(item.get("index") or 0) <= current:
             continue
-        started = _as_date(item.get("started_on"))
-        item_due = _as_date(item.get("due_on"))
-        if started:
-            item["started_on"] = (started + timedelta(days=7)).isoformat()
-        if item_due:
-            item["due_on"] = (item_due + timedelta(days=7)).isoformat()
+        _set_span(item, cursor)
+        item["planned_due_on"] = item["due_on"]
+        item["status"] = "pending"
+        item["outcome"] = ""
+        cursor = cursor + timedelta(days=7)
+    study["current_week"] = current + 1
     study["weeks"] = weeks
     return study
 
@@ -551,18 +678,33 @@ def plan_finished(study: dict[str, Any]) -> bool:
     return bool(weeks) and all(w.get("status") == "passed" for w in weeks)
 
 
+_OUTCOME_LABEL = {
+    "early": "提前完成",
+    "done": "完成",
+    "late": "超时完成",
+    "missed": "未完成",
+}
+
+
 def format_checklist(study: dict[str, Any]) -> str:
     lines = [f"{study.get('title') or study.get('tech')} 任务清单", ""]
+    current = int(study.get("current_week") or 1)
     for week in study.get("weeks") or []:
-        state = {"pending": "未验收", "passed": "已通过"}.get(str(week.get("status")), "未验收")
+        outcome = _OUTCOME_LABEL.get(str(week.get("outcome") or ""))
+        if not outcome and int(week.get("index") or 0) < current and week.get("status") == "passed":
+            outcome = "完成"
+        state = f"（{outcome}）" if outcome else ""
         span = ""
         if week.get("started_on") and week.get("due_on"):
             span = f" {week.get('started_on')} 至 {week.get('due_on')}"
-        lines.append(f"第{week.get('index')}周（{state}）{week.get('title')}{span}")
-        for requirement in week.get("requirements") or []:
-            lines.append(f"- {requirement}")
-        if week.get("acceptance"):
-            lines.append(f"验收：{week.get('acceptance')}")
+        lines.append(f"第{week.get('index')}周{state} {week.get('title')}{span}")
+        requirement = ""
+        for item in week.get("requirements") or []:
+            requirement = str(item).strip()
+            if requirement:
+                break
+        if requirement:
+            lines.append(requirement)
         lines.append("")
-    lines.append("每天可以提交今日完成。每周单独验收。未完成会把这一周和后面的时间顺延。")
+    lines.append("只核对本周。提前核对后，后面各周从提交当天重新排开。")
     return "\n".join(lines).strip()

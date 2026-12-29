@@ -26,127 +26,87 @@ function isProduceJobRunning(job?: { status?: string; started_at?: string } | nu
 type StudyWeek = {
   index: number;
   title?: string;
-  deliverable?: string;
   requirements?: string[];
   acceptance?: string;
-  sources?: string[];
   status?: string;
-  note?: string;
+  outcome?: string;
   started_on?: string;
   due_on?: string;
-  day_done?: string[];
 };
 
-function localToday(): string {
-  const now = new Date();
-  const month = String(now.getMonth() + 1).padStart(2, "0");
-  const day = String(now.getDate()).padStart(2, "0");
-  return `${now.getFullYear()}-${month}-${day}`;
+function weekStateLabel(week: StudyWeek): string {
+  if (week.outcome === "early") return "提前完成";
+  if (week.outcome === "late") return "超时完成";
+  if (week.outcome === "done") return "完成";
+  if (week.outcome === "missed") return "未完成";
+  if (week.status === "passed") return "完成";
+  return "";
 }
 
 function WeeklyPlan({
   goal,
-  open,
-  note,
   busy,
-  onNote,
   onReview,
-  onToday,
 }: {
   goal: Goal;
-  open: boolean;
-  note: string;
   busy: boolean;
-  onNote: (value: string) => void;
-  onReview: (week: number, passed: boolean) => void;
-  onToday: () => void;
+  onReview: (week: number) => void;
 }) {
   const study = (goal.life_config?.study || {}) as { current_week?: number; weeks?: StudyWeek[] };
   const weeks = Array.isArray(study.weeks) ? study.weeks : [];
   const current = Number(study.current_week || 1);
-  const today = localToday();
-  if (!open) return null;
   return (
-    <div className="space-y-3">
-      <Card>
-          <CardTitle>任务清单</CardTitle>
-          <p className="mt-1 text-sm text-muted">这是生成方案时排出的每周要求。每天可以提交完成，每一周单独验收。未完成会把这一周和后面的时间顺延。</p>
-          {!weeks.length && <p className="mt-3 text-sm text-muted">还没有任务清单。先点「生成方案」，这里会列出每周要完成的要求。</p>}
-          <div className="mt-4 space-y-3">
-            {weeks.map((week) => {
-              const passed = week.status === "passed";
-              const active = week.index === current && !passed;
-              const doneToday = (week.day_done || []).includes(today);
-              const requirements = (week.requirements || []).filter(Boolean);
-              const sources = (week.sources || []).filter((url) => /^https?:\/\//.test(url));
-              return (
-                <div key={week.index} className="rounded-lg border border-[#E2DDD2] bg-white px-3 py-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="text-sm font-medium text-ink">
-                        第{week.index}周 {week.title}
-                      </div>
-                      <div className="mt-0.5 text-xs text-muted">
-                        {week.started_on ? `${week.started_on} 至 ${week.due_on || "待定"}` : "等上一周通过后开始"}
-                      </div>
-                    </div>
-                    <span className="font-mono text-[11px] text-faint">{passed ? "已验收" : active ? "进行中" : "未开始"}</span>
-                  </div>
-                  {requirements.length > 0 && (
-                    <ul className="mt-2 list-disc space-y-1 pl-4 text-sm text-ink/85">
-                      {requirements.map((item) => (
-                        <li key={item}>{item}</li>
-                      ))}
-                    </ul>
-                  )}
-                  {(week.acceptance || week.deliverable) && (
-                    <p className="mt-2 text-xs text-muted">验收标准：{week.acceptance || week.deliverable}</p>
-                  )}
-                  {sources.length > 0 && (
-                    <p className="mt-1 text-xs text-muted">
-                      参考：
-                      {sources.map((url) => (
-                        <a key={url} href={url} target="_blank" rel="noreferrer" className="ml-2 underline">
-                          {url.replace(/^https?:\/\//, "").slice(0, 42)}
-                        </a>
-                      ))}
-                    </p>
-                  )}
-                  {week.note ? <p className="mt-2 text-xs text-muted">说明：{week.note}</p> : null}
-                  {active && (
-                    <div className="mt-3 space-y-2">
-                      <Button size="sm" variant="outline" disabled={busy || doneToday} onClick={onToday}>
-                        {doneToday ? "今日已提交" : "提交今日完成"}
-                      </Button>
-                      <textarea
-                        className="field min-h-16 w-full p-3 text-sm"
-                        placeholder="验收说明，可选"
-                        value={note}
-                        onChange={(e) => onNote(e.target.value)}
-                      />
-                      <div className="flex flex-wrap gap-2">
-                        <Button size="sm" disabled={busy} onClick={() => onReview(week.index, true)}>
-                          验收：完成
-                        </Button>
-                        <Button size="sm" variant="outline" disabled={busy} onClick={() => onReview(week.index, false)}>
-                          验收：未完成
-                        </Button>
-                      </div>
-                    </div>
-                  )}
-                  {!active && (
-                    <div className="mt-3">
-                      <Button size="sm" variant="outline" disabled>
-                        {passed ? "本周已验收" : "等待上一周验收"}
-                      </Button>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+    <section className="h-[calc(100vh-210px)] min-h-[540px] overflow-y-auto rounded-xl border border-[#E2DDD2] bg-[#FCFBF8] px-5 py-5 shadow-[0_1px_0_rgba(28,25,23,0.06)]">
+      <h2 className="text-[15px] font-medium text-ink">任务清单</h2>
+      <p className="mt-1 max-w-[70ch] text-sm leading-relaxed text-muted">
+        每周一件要完成的事。只核对本周，可以提前。提前核对后，后面各周从提交当天重新排开。过了本周还没核对，结束日记到今天，状态是未完成。
+      </p>
+      {!weeks.length && (
+        <p className="mt-4 text-sm text-muted">任务清单还在生成。稍后再打开；若一直没有，点「生成方案」重试。</p>
+      )}
+      {weeks.length > 0 && (
+        <div className="mt-5 overflow-hidden rounded-lg border border-[#E2DDD2] bg-white">
+          <div className="hidden grid-cols-[minmax(0,1.6fr)_11.5rem] bg-[#EFECE4] text-xs font-medium text-ink md:grid">
+            <div className="px-3 py-2">每周要求</div>
+            <div className="border-l border-[#E2DDD2] px-3 py-2">完成核对</div>
           </div>
-        </Card>
-    </div>
+          {weeks.map((week) => {
+            const requirement = (week.requirements || []).find((item) => item.trim()) || week.acceptance || week.title || "";
+            const label = weekStateLabel(week);
+            const canReview = week.index === current && week.status !== "passed";
+            return (
+              <div
+                key={week.index}
+                className="grid border-t border-[#E2DDD2] first:border-t-0 md:grid-cols-[minmax(0,1.6fr)_11.5rem] md:first:border-t"
+              >
+                <div className="px-3 py-3">
+                  <div className="text-sm font-medium text-ink">
+                    第{week.index}周 {week.title}
+                  </div>
+                  <div className="mt-0.5 font-mono text-[11px] tabular-nums text-faint">
+                    {week.started_on || "—"} 至 {week.due_on || "—"}
+                  </div>
+                  <p className="mt-2 text-sm leading-relaxed text-ink/85">{requirement}</p>
+                </div>
+                <div className="flex flex-col items-start justify-center gap-2 border-t border-[#E2DDD2] px-3 py-3 md:border-l md:border-t-0">
+                  <div className="text-xs font-medium text-ink md:hidden">完成核对</div>
+                  {label ? (
+                    <span
+                      className={`font-mono text-[11px] tabular-nums ${label === "未完成" ? "text-[#C25934]" : "text-[#1F4E3D]"}`}
+                    >
+                      {label}
+                    </span>
+                  ) : null}
+                  <Button size="sm" variant={canReview ? "default" : "outline"} disabled={!canReview || busy} onClick={() => onReview(week.index)}>
+                    核对完成
+                  </Button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -381,37 +341,6 @@ export default function GoalDetailPage() {
           <p className="font-mono text-[11px] tabular-nums text-faint">创建于 {new Date(goal.created_at).toLocaleString()}</p>
         ) : null}
       </div>
-      {goal.kind === "learn_tech" && (
-        <WeeklyPlan
-          goal={goal}
-          open={showWeeks}
-          note={note}
-          busy={busy}
-          onNote={setNote}
-          onReview={(week, passed) => {
-            setBusy(true);
-            void api
-              .studyReview(goal.id, passed, note, week)
-              .then((g) => {
-                setGoal(g);
-                setMessage(passed ? "本周已通过，下一周从今天开始。" : "本周未完成，后续时间已顺延一周。");
-              })
-              .catch((e) => setMessage(String((e as Error).message || e)))
-              .finally(() => setBusy(false));
-          }}
-          onToday={() => {
-            setBusy(true);
-            void api
-              .studyDay(goal.id)
-              .then((g) => {
-                setGoal(g);
-                setMessage("已记下今天完成。");
-              })
-              .catch((e) => setMessage(String((e as Error).message || e)))
-              .finally(() => setBusy(false));
-          }}
-        />
-      )}
       {waitingApproval && (
         <p className="text-sm text-amber">有操作正在等待你在收件箱确认，确认前暂不能启动或暂停。</p>
       )}
@@ -447,7 +376,32 @@ export default function GoalDetailPage() {
         </Card>
       )}
 
-      <GoalChat goalId={goal.id} goalKind={goal.kind} />
+      {goal.kind === "learn_tech" && showWeeks ? (
+        <WeeklyPlan
+          goal={goal}
+          busy={busy}
+          onReview={(week) => {
+            setBusy(true);
+            void api
+              .studyReview(goal.id, true, "", week)
+              .then((g) => {
+                setGoal(g);
+                const study = (g.life_config?.study || {}) as { weeks?: StudyWeek[] };
+                const reviewed = (study.weeks || []).find((item) => item.index === week);
+                const label = reviewed ? weekStateLabel(reviewed) : "完成";
+                setMessage(
+                  label === "提前完成" || label === "超时完成"
+                    ? `已记为${label}，后面各周从今天起重新排开。`
+                    : "本周已核对完成，后面各周从今天起重新排开。"
+                );
+              })
+              .catch((e) => setMessage(String((e as Error).message || e)))
+              .finally(() => setBusy(false));
+          }}
+        />
+      ) : (
+        <GoalChat goalId={goal.id} goalKind={goal.kind} />
+      )}
     </div>
   );
 }

@@ -50,20 +50,95 @@ def _positive_int(raw: Any, *, limit: int = 20) -> int | None:
 
 
 def reco_quota_line(kind: str, prefs: dict[str, Any]) -> str:
-    """有推荐数量时，要求本期条数与填写一致。未填则不限定。"""
+    """填写了推荐数量时，本期按该数量生成：不足按实际，超出按排名截断。未填则不限定。"""
     count = _positive_int(prefs.get("reco_count"))
     if kind == "media_reco" and count is None:
         hot = _positive_int(prefs.get("hot_count"))
         niche = _positive_int(prefs.get("niche_count"))
         if hot or niche:
-            return f"大众热点正好 {hot or 1} 部，小众有看点正好 {niche or 1} 部。"
+            return (
+                f"大众热点最多 {hot or 1} 部，小众有看点最多 {niche or 1} 部。"
+                "候选不足就按实际部数，不要凑数。"
+            )
     if count is None:
         return ""
     if kind == "media_reco":
-        return f"本期推荐合计正好 {count} 部。热点与小众都要有，两边条数相加等于 {count}，不要多也不要少。"
+        return (
+            f"本期最多推荐 {count} 部，按推荐优先级从高到低排列，每条写 rank（1 最高）。"
+            "热点与小众都要有。真实候选不足就按实际部数，不要凑数，也不要超过这个数量。"
+        )
     if kind == "novel_reco":
-        return f"本期正好推荐 {count} 本，不要多也不要少。"
+        return (
+            f"本期最多推荐 {count} 本，按推荐优先级从高到低排列，每条写 rank（1 最高）。"
+            "真实书目不足就按实际本数，不要凑数，也不要超过这个数量。"
+        )
     return ""
+
+
+def reco_result_limit(kind: str, prefs: dict[str, Any]) -> int | None:
+    """生成后截断用的条数。未填推荐数量则不截断。"""
+    if kind not in ("media_reco", "novel_reco"):
+        return None
+    count = _positive_int(prefs.get("reco_count"))
+    if count is not None:
+        return count
+    if kind == "media_reco":
+        hot = _positive_int(prefs.get("hot_count"))
+        niche = _positive_int(prefs.get("niche_count"))
+        if hot or niche:
+            return (hot or 1) + (niche or 1)
+    return None
+
+
+def _item_rank(item: dict[str, Any]) -> int | None:
+    try:
+        n = int(item.get("rank"))
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 1 else None
+
+
+def cap_reco_payload(payload: dict[str, Any], limit: int | None) -> dict[str, Any]:
+    """条数不超过 limit。有 rank 时按排名留前 N；否则按条目出现顺序截断。不足则原样保留。"""
+    if limit is None or limit < 1 or not isinstance(payload, dict):
+        return payload
+    sections = payload.get("sections")
+    if not isinstance(sections, list):
+        return payload
+    located: list[tuple[int, int, dict[str, Any]]] = []
+    for si, sec in enumerate(sections):
+        if not isinstance(sec, dict):
+            continue
+        for ii, item in enumerate(sec.get("items") or []):
+            if isinstance(item, dict) and str(item.get("name") or "").strip():
+                located.append((si, ii, item))
+    if len(located) <= limit:
+        return payload
+    if any(_item_rank(item) is not None for _, _, item in located):
+        located.sort(
+            key=lambda row: (
+                _item_rank(row[2]) is None,
+                _item_rank(row[2]) if _item_rank(row[2]) is not None else 10**9,
+                row[0],
+                row[1],
+            )
+        )
+    keep_ids = {id(item) for _, _, item in located[:limit]}
+    new_sections: list[dict[str, Any]] = []
+    for sec in sections:
+        if not isinstance(sec, dict):
+            continue
+        raw_items = [it for it in (sec.get("items") or []) if isinstance(it, dict)]
+        named = [it for it in raw_items if str(it.get("name") or "").strip()]
+        kept_items = [it for it in raw_items if id(it) in keep_ids]
+        if named and not kept_items:
+            continue
+        cloned = dict(sec)
+        cloned["items"] = kept_items
+        new_sections.append(cloned)
+    out = dict(payload)
+    out["sections"] = new_sections
+    return out
 
 
 def _format_body(data: dict[str, Any]) -> tuple[str, str]:
@@ -121,6 +196,7 @@ async def run_reco_pipeline(
     prefs = _prefs(goal)
     shape = _KIND_SHAPE.get(kind, "按任务描述给出可执行建议。")
     quota = reco_quota_line(kind, prefs)
+    item_fields = '{"name":"名称","why":"理由","note":"补充","rank":1}' if quota else '{"name":"名称","why":"理由","note":"补充"}'
     system = (
         f"你是 GoalOS「{profile.title_zh}」编辑。\n"
         f"语气：{profile.tone_prompt}\n"
@@ -130,7 +206,7 @@ async def run_reco_pipeline(
         + (f"{quota}\n" if quota else "")
         + "JSON 结构：\n"
         '{"summary":"一句话","sections":[{"title":"分轨标题","detail":"总述",'
-        '"items":[{"name":"名称","why":"理由","note":"补充"}]}]}'
+        f'"items":[{item_fields}]}}]}}'
     )
     user = (
         f"任务标题：{goal.title}\n"
@@ -141,6 +217,7 @@ async def run_reco_pipeline(
     )
     data = await client.complete_json(system, user, temperature=0.4, max_tokens=4096)
     payload = data if isinstance(data, dict) else {}
+    payload = cap_reco_payload(payload, reco_result_limit(kind, prefs))
     summary, body = _format_body(payload)
     items: list[dict[str, Any]] = []
     for section in payload.get("sections") or []:
