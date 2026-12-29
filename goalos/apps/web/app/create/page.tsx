@@ -16,7 +16,7 @@ import {
   type FieldMeta,
 } from "@/lib/lifeGoalFields";
 
-type FieldValue = string | string[] | number | undefined;
+type FieldValue = string | string[] | number | boolean | undefined;
 type FormValues = Record<string, FieldValue>;
 
 const inputClass = "field w-full";
@@ -251,6 +251,25 @@ function FieldBlock({
   );
 }
 
+function DailyFocusRow({ on, onChange }: { on: boolean; onChange: (next: boolean) => void }) {
+  return (
+    <label className="flex items-start gap-3 border-t border-line pt-5">
+      <input
+        type="checkbox"
+        className="mt-1 h-4 w-4 accent-[#1F4E3D]"
+        checked={on}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+      <span>
+        <span className="text-sm font-medium text-ink">每天发送任务重点</span>
+        <span className="mt-1 block text-xs leading-relaxed text-muted">
+          可选。按每周要完成的事，每天发一条新的重点，不重复。这一周超时还没核对就不再发；提前核对完成后，改为发下一周。发到已设置的邮箱。
+        </span>
+      </span>
+    </label>
+  );
+}
+
 function isFilled(v: FieldValue): boolean {
   if (v === undefined || v === "") return false;
   if (Array.isArray(v)) return v.length > 0;
@@ -281,7 +300,7 @@ export default function CreatePage() {
   function openConfig(kind: string) {
     const profile = kinds.find((k) => k.kind === kind);
     setSelectedKind(kind);
-    setShowOptional(false);
+    setShowOptional(kind === "novel_reco" || kind === "media_reco");
     setError(null);
     const init: FormValues = {};
     if (profile?.default_cadence) init.cadence = profile.default_cadence;
@@ -289,6 +308,7 @@ export default function CreatePage() {
       init.region = "中国";
       init.language = "中文";
     }
+    if (kind === "novel_reco" || kind === "media_reco") init.reco_count = 5;
     setValues(init);
   }
 
@@ -318,6 +338,13 @@ export default function CreatePage() {
     if (countError) {
       setError(countError);
       return;
+    }
+    if (selected.kind === "learn_tech") {
+      const weeks = Number(values.week_count);
+      if (!Number.isInteger(weeks) || weeks < 2 || weeks > 24) {
+        setError("周数请填 2 到 24 的整数。");
+        return;
+      }
     }
     setBusy(true);
     setError(null);
@@ -412,10 +439,18 @@ export default function CreatePage() {
             cadenceOptions={selected.cadence_options}
             required
           />
+          {selected.kind === "learn_tech" ? (
+            <div className="mt-5">
+              <DailyFocusRow
+                on={values.daily_focus === true}
+                onChange={(on) => setValues((prev) => ({ ...prev, daily_focus: on ? true : undefined }))}
+              />
+            </div>
+          ) : null}
         </div>
       </section>
 
-      <section className="panel p-6">
+      {selected.kind !== "learn_tech" ? <section className="panel p-6">
         <button
           type="button"
           className="flex w-full items-center justify-between text-left"
@@ -437,7 +472,7 @@ export default function CreatePage() {
             />
           </div>
         )}
-      </section>
+      </section> : null}
 
       {error && <p className="text-sm text-amber">{error}</p>}
 

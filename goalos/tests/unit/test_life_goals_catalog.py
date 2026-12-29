@@ -6,7 +6,7 @@ from goalos.life_goals.catalog import (
     require_kind,
     strip_inbox_keep,
 )
-from goalos.life_goals.reco_pipeline import reco_quota_line
+from goalos.life_goals.reco_pipeline import cap_reco_payload, reco_quota_line, reco_result_limit
 from goalos.schemas.enums import GoalKind, ToneStyle
 
 
@@ -46,10 +46,51 @@ def test_reco_requires_only_cadence_and_inbox_is_not_capped():
 
 def test_reco_quota_follows_count_when_set():
     assert reco_quota_line("novel_reco", {}) == ""
-    assert "正好推荐 4 本" in reco_quota_line("novel_reco", {"reco_count": 4})
-    assert "合计正好 3 部" in reco_quota_line("media_reco", {"reco_count": "3"})
+    assert reco_result_limit("novel_reco", {}) is None
+    novel = reco_quota_line("novel_reco", {"reco_count": 4})
+    assert "最多推荐 4 本" in novel
+    assert "实际" in novel
+    media = reco_quota_line("media_reco", {"reco_count": "3"})
+    assert "最多推荐 3 部" in media
     assert reco_quota_line("novel_reco", {"reco_count": 0}) == ""
-    assert "大众热点正好 2 部" in reco_quota_line("media_reco", {"hot_count": 2, "niche_count": 1})
+    assert reco_result_limit("novel_reco", {"reco_count": 0}) is None
+    assert "大众热点最多 2 部" in reco_quota_line("media_reco", {"hot_count": 2, "niche_count": 1})
+    assert reco_result_limit("media_reco", {"hot_count": 2, "niche_count": 1}) == 3
+
+
+def test_cap_reco_payload_keeps_short_list_and_truncates_by_rank():
+    short = {"sections": [{"title": "书单", "items": [{"name": "甲", "rank": 1}]}]}
+    assert cap_reco_payload(short, 5) is short
+    assert cap_reco_payload(short, None) is short
+
+    over = {
+        "sections": [
+            {
+                "title": "热点",
+                "items": [
+                    {"name": "第六", "rank": 6},
+                    {"name": "第一", "rank": 1},
+                    {"name": "第三", "rank": 3},
+                ],
+            },
+            {
+                "title": "小众",
+                "items": [
+                    {"name": "第二", "rank": 2},
+                    {"name": "第四", "rank": 4},
+                    {"name": "第五", "rank": 5},
+                ],
+            },
+        ]
+    }
+    capped = cap_reco_payload(over, 5)
+    names = [item["name"] for sec in capped["sections"] for item in sec["items"]]
+    assert "第六" not in names
+    assert set(names) == {"第一", "第二", "第三", "第四", "第五"}
+
+    plain = {"sections": [{"title": "书单", "items": [{"name": str(i)} for i in range(8)]}]}
+    kept = [item["name"] for item in cap_reco_payload(plain, 5)["sections"][0]["items"]]
+    assert kept == ["0", "1", "2", "3", "4"]
 
 
 def test_require_kind_rejects_unknown():

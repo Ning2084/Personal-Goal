@@ -13,10 +13,13 @@ from goalos.db.models import GoalRow, LifeResultRow
 from goalos.services.life_results import inbox_summary_line
 from goalos.life_goals.learn_pipeline import (
     SH_TZ,
+    daily_focus_enabled,
     ensure_study,
     focus_for_today,
+    mark_focus_sent,
+    open_focus,
     plan_finished,
-    week_needs_review,
+    roll_open_week,
 )
 from goalos.llm.deepseek import get_deepseek_client
 from goalos.schemas.enums import GoalStatus
@@ -38,10 +41,23 @@ async def tick_learn_daily(session: AsyncSession, *, now: datetime | None = None
     sent = 0
     for goal in goals:
         cfg = dict(goal.life_config or {})
-        study = await ensure_study(goal, get_deepseek_client())
+        study = roll_open_week(await ensure_study(goal, get_deepseek_client()), today)
         cfg["study"] = study
         if plan_finished(study):
             goal.status = GoalStatus.COMPLETED.value
+            goal.life_config = cfg
+            flag_modified(goal, "life_config")
+            await session.commit()
+            continue
+        prefs = (goal.life_config or {}).get("preferences") if isinstance(goal.life_config, dict) else {}
+        if not daily_focus_enabled(prefs if isinstance(prefs, dict) else {}):
+            goal.life_config = cfg
+            flag_modified(goal, "life_config")
+            await session.commit()
+            continue
+        focus = open_focus(study, today)
+        body = focus_for_today(study, today)
+        if not focus or not body:
             goal.life_config = cfg
             flag_modified(goal, "life_config")
             await session.commit()
@@ -52,24 +68,13 @@ async def tick_learn_daily(session: AsyncSession, *, now: datetime | None = None
                 select(LifeResultRow).where(LifeResultRow.goal_id == goal.id, LifeResultRow.title == title)
             )
         ).scalar_one_or_none()
-        if week_needs_review(study, today):
-            goal.status = GoalStatus.WAITING_USER.value
-            body = (
-                f"第 {study.get('current_week')} 周需要你验收。\n"
-                "在任务页打开任务清单，选择「验收：完成」或「验收：未完成」。未完成会把这一周和后面的时间顺延，不会把本周算作完成。"
-            )
-        elif goal.status == GoalStatus.WAITING_USER.value:
-            goal.life_config = cfg
-            flag_modified(goal, "life_config")
-            await session.commit()
-            continue
-        else:
-            body = focus_for_today(study, today)
         if existing:
             goal.life_config = cfg
             flag_modified(goal, "life_config")
             await session.commit()
             continue
+        mark_focus_sent(study, focus)
+        cfg["study"] = study
         session.add(
             LifeResultRow(
                 user_id=goal.user_id,

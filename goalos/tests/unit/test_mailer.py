@@ -61,6 +61,8 @@ def test_smtp_uses_project_name(monkeypatch):
     assert "上周对比" in html
     assert "background:#F4F1EA" in html
     assert "font-weight:600" in html
+    assert "width:100%" in html
+    assert "max-width:680px" not in html
 
 
 def test_mail_defaults_to_inbox_and_qq(monkeypatch):

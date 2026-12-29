@@ -589,8 +589,11 @@ async def create_goal(
 
     prefs = life_config.get("preferences") if isinstance(life_config.get("preferences"), dict) else {}
     if kind.value == "learn_tech":
-        from goalos.life_goals.learn_pipeline import long_goal_title
+        from goalos.life_goals.learn_pipeline import long_goal_title, prepare_long_goal_prefs
+        from goalos.llm.deepseek import get_deepseek_client
 
+        prefs = await prepare_long_goal_prefs(dict(prefs), get_deepseek_client())
+        life_config["preferences"] = prefs
         titled = long_goal_title(prefs, fallback=title)
         if titled:
             title = titled
@@ -633,6 +636,23 @@ async def create_goal(
 
     goal.life_config = ensure_schedule_anchor(goal)
     flag_modified(goal, "life_config")
+
+    if kind.value == "learn_tech":
+        from goalos.life_goals.learn_pipeline import ensure_study
+        from goalos.llm.deepseek import get_deepseek_client
+
+        try:
+            study = await ensure_study(goal, get_deepseek_client())
+            cfg = dict(goal.life_config or {})
+            cfg["study"] = study
+            goal.life_config = cfg
+            if study.get("title"):
+                goal.title = str(study["title"])
+            flag_modified(goal, "life_config")
+        except Exception as exc:  # noqa: BLE001
+            import logging
+
+            logging.getLogger("goalos.learn").warning("learn plan on create skipped goal err=%s", exc)
 
     # 任务专属 Memory：语气 + 命名空间 + 默认偏好
     mem = MemoryService(session)
@@ -830,7 +850,24 @@ async def get_goal(
     answered = clear_satisfied_questions(row)
     if answered:
         flag_modified(row, "clarifying_questions")
-    if cleared or answered:
+    rolled = False
+    if (row.kind or "") == "learn_tech":
+        from goalos.life_goals.learn_pipeline import SH_TZ, roll_open_week
+
+        cfg = dict(row.life_config or {})
+        study = cfg.get("study") if isinstance(cfg.get("study"), dict) else None
+        if study and study.get("weeks"):
+            import json
+
+            before = json.dumps(study, ensure_ascii=False, sort_keys=True, default=str)
+            rolled_study = roll_open_week(study, datetime.now(SH_TZ).date())
+            after = json.dumps(rolled_study, ensure_ascii=False, sort_keys=True, default=str)
+            if before != after:
+                cfg["study"] = rolled_study
+                row.life_config = cfg
+                flag_modified(row, "life_config")
+                rolled = True
+    if cleared or answered or rolled:
         await session.commit()
         await session.refresh(row)
     return _goal_out(row)
@@ -986,6 +1023,8 @@ async def update_goal(
     # 创建时间、任务状态不可在编辑页手动改写
     data.pop("status", None)
     data.pop("created_at", None)
+    stored_prefs = (row.life_config or {}).get("preferences") if isinstance(row.life_config, dict) else {}
+    old_learn_prefs = dict(stored_prefs) if isinstance(stored_prefs, dict) else {}
     if "life_config" in data and data["life_config"] is not None:
         from goalos.services.cadence import normalize_schedule_anchor_input
 
@@ -1005,13 +1044,55 @@ async def update_goal(
         flag_modified(row, "life_config")
     for k, v in data.items():
         setattr(row, k, v)
-    if (row.kind or "") == "learn_tech" and "title" not in data:
-        from goalos.life_goals.learn_pipeline import long_goal_title
+    if (row.kind or "") == "learn_tech":
+        from goalos.life_goals.learn_pipeline import (
+            SH_TZ,
+            build_study_plan,
+            long_goal_title,
+            prepare_long_goal_prefs,
+            propose_week_specs,
+        )
+        from goalos.llm.deepseek import get_deepseek_client
 
-        prefs = (row.life_config or {}).get("preferences") or {}
-        titled = long_goal_title(prefs if isinstance(prefs, dict) else {}, fallback=row.title)
+        cfg = dict(row.life_config or {})
+        prefs = dict(cfg.get("preferences") or {}) if isinstance(cfg.get("preferences"), dict) else {}
+        text_changed = str(prefs.get("goal_text") or "") != str(old_learn_prefs.get("goal_text") or old_learn_prefs.get("tech_name") or "")
+        weeks_changed = str(prefs.get("week_count") or "") != str(old_learn_prefs.get("week_count") or "")
+        if text_changed or not prefs.get("title_phrase"):
+            prefs = await prepare_long_goal_prefs(prefs, get_deepseek_client())
+            cfg["preferences"] = prefs
+            row.life_config = cfg
+            flag_modified(row, "life_config")
+        titled = long_goal_title(prefs, fallback=row.title)
         if titled:
             row.title = titled
+        study = cfg.get("study") if isinstance(cfg.get("study"), dict) else None
+        weeks = study.get("weeks") if isinstance(study, dict) else None
+        touched = text_changed or weeks_changed
+        progressed = isinstance(weeks, list) and any(
+            isinstance(week, dict) and (week.get("status") == "passed" or week.get("outcome") in {"early", "done", "late"})
+            for week in weeks
+        )
+        if touched and not progressed:
+            try:
+                specs = await propose_week_specs(row, get_deepseek_client())
+                fresh = build_study_plan(row, today=datetime.now(SH_TZ).date(), specs=specs)
+                cfg["study"] = fresh
+                row.life_config = cfg
+                flag_modified(row, "life_config")
+                if fresh.get("title"):
+                    row.title = str(fresh["title"])
+            except Exception as exc:  # noqa: BLE001
+                import logging
+
+                logging.getLogger("goalos.learn").warning("learn plan on edit skipped err=%s", exc)
+        elif isinstance(study, dict):
+            study["title"] = row.title
+            study["tech"] = prefs.get("goal_text") or study.get("tech")
+            study["theme"] = prefs.get("goal_theme") or study.get("theme")
+            cfg["study"] = study
+            row.life_config = cfg
+            flag_modified(row, "life_config")
     row.updated_at = datetime.now(timezone.utc)
     await session.commit()
     await session.refresh(row)

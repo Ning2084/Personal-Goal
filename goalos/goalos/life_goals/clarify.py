@@ -20,10 +20,8 @@ FIELD_HINTS: dict[str, str] = {
     "follow_reminders": "请选择是否开启出行提醒",
     "location": "请填写当前地点或定位",
     "meal_slot": "请确认餐次（午饭/晚饭）与大致时间",
-    "goal_theme": "请选择长期目标类型",
-    "tech_name": "请填写具体内容",
-    "week_count": "请填写学习周数",
-    "weekly_hours": "请填写每周能投入的小时数",
+    "goal_text": "请填写目标",
+    "week_count": "请填写周数",
 }
 
 # 描述由中文标签拼成，用这些词判断该字段已经写过
@@ -41,10 +39,8 @@ FIELD_MARKERS: dict[str, tuple[str, ...]] = {
     "follow_reminders": ("出行提醒",),
     "location": ("当前位置", "商圈", "地点", "已定位"),
     "meal_slot": ("餐次", "午饭", "晚饭", "中饭", "午餐", "晚餐"),
-    "goal_theme": ("目标类型", "学技术", "减肥"),
-    "tech_name": ("具体内容", "要学的技术", "技术"),
+    "goal_text": ("目标",),
     "week_count": ("周数", "几周"),
-    "weekly_hours": ("每周", "小时"),
 }
 
 
@@ -107,6 +103,8 @@ def clear_satisfied_questions(goal: Any) -> bool:
         for field in required
         if field in FIELD_HINTS and field_already_answered(field, description=description, prefs=prefs)
     }
+    current_hints = {FIELD_HINTS[field] for field in required if field in FIELD_HINTS}
+    drop.update(q for q in questions if q in FIELD_HINTS.values() and q not in current_hints)
     kept = [q for q in questions if q not in drop]
     if kept == questions:
         return False
