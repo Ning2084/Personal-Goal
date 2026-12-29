@@ -20,16 +20,16 @@ export function longGoalTitle(goal: {
   if (goal.kind !== "learn_tech") return goal.title;
   const cfg = goal.life_config || {};
   const study = cfg.study as { title?: string } | undefined;
-  if (study?.title) return study.title;
   const prefs = (cfg.preferences || {}) as Record<string, unknown>;
   const weeks = Number(prefs.week_count || 0);
   const count = weeks >= 2 ? weeks : 8;
-  const phrase = String(prefs.title_phrase || "").trim();
-  if (phrase) return `${count}周 (${phrase})`;
-  if (/\d+周\s*[（(]/.test(goal.title)) return goal.title;
+  const phrase = String(prefs.title_phrase || "").trim().replace(/^[（(]+|[)）]+$/g, "");
+  if (phrase) return `${count}周${phrase}`;
+  const stored = (study?.title || goal.title || "").replace(/^(\d+周)\s*[（(]\s*(.+?)\s*[)）]\s*$/, "$1$2");
+  if (stored) return stored;
   const text = String(prefs.goal_text || prefs.tech_name || "").trim();
   if (!text) return goal.title;
-  return `${count}周 (${text})`;
+  return `${count}周${text}`;
 }
 
 export function kindLabel(kind: string | null | undefined): string {

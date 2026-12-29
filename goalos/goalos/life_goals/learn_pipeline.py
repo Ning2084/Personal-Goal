@@ -24,30 +24,31 @@ _TITLE_SYSTEM = """你是 GoalOS 的长期目标命名。根据用户手写的�
 {"theme":"学技术或减肥或生活或其他","phrase":"括号内短句"}
 
 规则：
-- phrase 会放进「8周 (phrase)」，不要写周数，不要加括号。
+- phrase 直接接在周数后面，例如「8周学agent」「12周减肥10kg」。不要写周数，不要加括号。
 - 学技术：写成「学」加技术名。去掉「一门」「技术」「学习」等套话。例如「学一门技术agent」写成「学agent」。
 - 减肥：写成「减肥」加数量和单位，单位照用户原文保留。例如「减肥10kg」。没有数量就写「减肥」。
 - 生活或其他：用不超过 12 个字的目标本身，不要加「学」。
 - theme 由内容决定。学技术、减肥、作息习惯、阅读等都要区分开。"""
 
-_POINT_SYSTEM = """你是 GoalOS 的长期目标带教。根据手写目标、周数和检索摘录，写出可以直接执行的任务清单。
+_POINT_SYSTEM = """你是 GoalOS 的长期目标带教。根据手写目标、周数和检索摘录，写出一条前后衔接的任务清单。每周仍然只完成一件事，但这件事要写成能照着做的关键步骤，不要一句口号。
 
-学技术时从能核对的操作排起：安装、命令、对象、结果。
-减肥时按周写饮食、活动、称重和记录，给出可核对的做法，不要写成技术课。
-生活习惯按周写一个能当天核对的行为。
+学技术时按「能跑起来、核心对象、最小可用、串成作品」安排。每周点名工具、命令或接口、要改的对象，以及看得见的结果，并写明它用到上一周留下的产物。
+减肥时按周写饮食、活动、称重和记录，给出份量、次数或时长，不要写成技术课。
+生活习惯按周写一个能当天核对的行为，写清触发时机和完成标准。
 
 只输出一个 JSON 对象，不要 Markdown：
 {"weeks":[{"title":"本周题目","requirement":"这一周应该完成的一件事","acceptance":"怎样算完成","focuses":["第1天重点","第2天重点","第3天重点","第4天重点","第5天重点","第6天重点","第7天重点"],"sources":["https://只从摘录里出现过的链接"]}]}
 
 要求：
-- weeks 条数与用户给出的周数完全一致，由浅到深，前后衔接。
+- weeks 条数与用户给出的周数完全一致。整份清单覆盖该目标的关键能力，由浅到深，不能四周都停在安装或概念。
 - title 是这件事本身，不超过 22 个字，不要写成「第N周」。
-- 每周只有一条 requirement。写清对象、动作和结果，适当具体，不超过 80 个字。
-- focuses 必须是 7 条，对应这一周的 7 天。每天一条，按 requirement 递进，彼此不能重复，后一天比前一天更进一步。
-- 禁止空泛句子，例如「学习基础」「了解概念」「继续练习」。
-- acceptance 用一句话写本周怎样算完成。
+- 每周只有一条 requirement，90 到 160 个字。用逗号或分号串起 3 到 4 个关键步骤：做什么、用什么、得到什么。必须出现具体对象，例如命令、文件、接口、食物、次数或数值。
+- 后一周的第一步要使用前一周的产物。最后一周把前面的产物合成一个可以演示或核对的结果。
+- focuses 必须是 7 条，对应这一周的 7 天。每天一条，把 requirement 里的步骤拆开，彼此不能重复，不超过 40 个字。
+- 禁止空泛句子，例如「学习基础」「了解概念」「继续练习」「掌握核心」「深入理解」。
+- acceptance 用一句话写本周可核对的结果，不超过 60 个字。
 - sources 只能填写检索摘录里出现过的 http 链接；摘录没有就给空数组。不要编造链接。
-- 检索摘录里的主题、工具和步骤要写进对应周；摘录为空时按该主题的公开常识写具体要求。"""
+- 检索摘录里的文档名、接口、章节、工具和步骤要写进对应周；摘录为空时按该主题的公开常识写，仍然要具体。"""
 
 
 def _prefs(goal: GoalRow) -> dict[str, Any]:
@@ -113,13 +114,13 @@ def _accept_phrase(theme: str, phrase: str, text: str) -> str:
 
 
 def long_goal_title(prefs: dict[str, Any] | None, *, fallback: str = "") -> str:
-    """工作台显示名：8周 (学agent) 或 12周 (减肥10kg)。"""
+    """工作台显示名：8周学agent 或 12周减肥10kg。"""
     weeks = week_count_of(prefs)
     phrase = str((prefs or {}).get("title_phrase") or "").strip()
     if not phrase:
         phrase = phrase_for_goal(goal_text_of(prefs, fallback))[1]
-    phrase = phrase.strip("()（）") or "长期目标"
-    return f"{weeks}周 ({phrase})"
+    phrase = phrase.strip("()（） ") or "长期目标"
+    return f"{weeks}周{phrase}"
 
 
 def daily_focus_enabled(prefs: dict[str, Any] | None) -> bool:
@@ -186,16 +187,46 @@ def _unwrap_ddg(href: str) -> str:
     return url.split("#", 1)[0][:300]
 
 
-async def _search_snippets(query: str) -> list[dict[str, str]]:
+_PAGE_NOISE = re.compile(r"(?is)<(script|style|noscript|svg|iframe)[^>]*>.*?</\1>")
+
+
+def evidence_queries(theme: str, subject: str) -> tuple[str, ...]:
+    """按目标类型准备检索词：官方依据、关键内容和可执行路线各查一次。"""
+    topic = (subject or "").strip() or ("减重" if theme == "减肥" else "这项技术")
+    if theme == "减肥":
+        return (
+            f"{topic} 膳食指南 每周",
+            f"{topic} 运动 体重记录 官方建议",
+            f"{topic} 科学减重 阶段安排",
+        )
+    if theme == "学技术":
+        return (
+            f"{topic} official documentation getting started",
+            f"{topic} 核心概念 关键接口",
+            f"{topic} 学习路线 动手项目",
+        )
+    return (
+        f"{topic} 可执行方法",
+        f"{topic} 每周安排 习惯",
+    )
+
+
+def _readable_excerpt(page: str, limit: int = 520) -> str:
+    text = _plain(_PAGE_NOISE.sub(" ", page or ""))
+    if len(text) < 80:
+        return ""
+    return text[:limit]
+
+
+async def _search_snippets(query: str, client: httpx.AsyncClient) -> list[dict[str, str]]:
     try:
-        async with httpx.AsyncClient(timeout=12, follow_redirects=True) as client:
-            resp = await client.post(
-                "https://html.duckduckgo.com/html/",
-                data={"q": query},
-                headers={"User-Agent": "Mozilla/5.0"},
-            )
-            resp.raise_for_status()
-            page = resp.text
+        resp = await client.post(
+            "https://html.duckduckgo.com/html/",
+            data={"q": query},
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        resp.raise_for_status()
+        page = resp.text
     except Exception as exc:  # noqa: BLE001
         log.warning("learn search failed q=%s err=%s", query, exc)
         return []
@@ -204,37 +235,64 @@ async def _search_snippets(query: str) -> list[dict[str, str]]:
     links = _DDG_LINK.findall(page)
     snippets = [_plain(item) for item in _DDG_SNIPPET.findall(page)]
     rows: list[dict[str, str]] = []
-    for index, (href, title_html) in enumerate(links[:6]):
+    for index, (href, title_html) in enumerate(links[:5]):
         title = _plain(title_html)
         snippet = snippets[index] if index < len(snippets) else ""
         url = _unwrap_ddg(href)
         if not title and not snippet:
             continue
-        rows.append({"title": title[:120], "snippet": snippet[:240], "url": url})
+        rows.append({"title": title[:120], "snippet": snippet[:320], "url": url})
     return rows
 
 
+async def _page_excerpt(url: str, client: httpx.AsyncClient) -> str:
+    if not url.startswith("http") or url.lower().endswith((".pdf", ".zip", ".png", ".jpg")):
+        return ""
+    try:
+        resp = await client.get(url, headers={"User-Agent": "Mozilla/5.0"})
+        if resp.status_code >= 400:
+            return ""
+        kind = (resp.headers.get("content-type") or "").lower()
+        if kind and "html" not in kind and "text" not in kind:
+            return ""
+        return _readable_excerpt(resp.text)
+    except Exception as exc:  # noqa: BLE001
+        log.info("learn page skipped url=%s err=%s", url[:120], exc)
+        return ""
+
+
 async def gather_plan_evidence(theme: str, subject: str) -> str:
-    """检索公开资料，给每周要求提供依据。失败时返回空串，不编造链接。"""
-    topic = subject or ("减重" if theme == "减肥" else "这项技术")
-    if theme == "减肥":
-        queries = (f"{topic} 科学减重 每周计划", f"{topic} 饮食 运动 官方建议")
-    else:
-        queries = (f"{topic} 官方文档 入门", f"{topic} 学习路线 实践")
+    """检索公开资料并读开关键页面，给每周要求提供依据。失败时返回空串，不编造链接。"""
     seen: set[str] = set()
-    lines: list[str] = []
-    for query in queries:
-        for row in await _search_snippets(query):
-            key = row["url"] or row["title"]
-            if not key or key in seen:
+    rows: list[dict[str, str]] = []
+    async with httpx.AsyncClient(timeout=12, follow_redirects=True) as client:
+        for query in evidence_queries(theme, subject):
+            for row in await _search_snippets(query, client):
+                key = row["url"] or row["title"]
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                rows.append(row)
+                if len(rows) >= 6:
+                    break
+            if len(rows) >= 6:
+                break
+        fetched = 0
+        for row in rows:
+            if fetched >= 4 or not row["url"]:
                 continue
-            seen.add(key)
-            bits = [row["title"], row["snippet"]]
-            if row["url"]:
-                bits.append(row["url"])
-            lines.append(" ".join(bit for bit in bits if bit)[:420])
-            if len(lines) >= 8:
-                return "\n".join(lines)
+            excerpt = await _page_excerpt(row["url"], client)
+            if excerpt:
+                row["excerpt"] = excerpt
+                fetched += 1
+    lines: list[str] = []
+    for row in rows:
+        bits = [row["title"], row["snippet"], row.get("excerpt") or ""]
+        if row["url"]:
+            bits.append(row["url"])
+        line = " ".join(bit for bit in bits if bit)
+        if line:
+            lines.append(line[:900])
     return "\n".join(lines)
 
 
@@ -249,7 +307,7 @@ def _requirements_of(raw: Any) -> list[str]:
     if not isinstance(raw, list):
         return items
     for item in raw:
-        line = _clean_line(item if isinstance(item, str) else "", 80)
+        line = _clean_line(item if isinstance(item, str) else "", 180)
         if line and line not in items:
             items.append(line)
     return items[:1]
@@ -278,8 +336,21 @@ def _sources_of(raw: Any, evidence: str) -> list[str]:
     return kept[:4]
 
 
+_VAGUE_REQUIREMENT = ("学习基础", "了解概念", "继续练习", "掌握核心", "深入理解", "熟悉一下")
+
+
+def _shallow_requirement(text: str) -> bool:
+    """一句过短、步骤太少或空泛的要求，还撑不起一周。"""
+    line = re.sub(r"\s+", "", text or "")
+    if len(line) < 72:
+        return True
+    if len(re.findall(r"[，,；;]", line)) < 2:
+        return True
+    return any(word in line for word in _VAGUE_REQUIREMENT)
+
+
 def normalize_week_specs(data: dict[str, Any], count: int, evidence: str = "") -> list[dict[str, Any]]:
-    """收成指定周数的任务清单。每周要有题面、至少两条要求和验收标准。"""
+    """收成指定周数的任务清单。每周一条写清关键步骤的要求，并带验收标准。"""
     raw = data.get("weeks") if isinstance(data, dict) else None
     specs: list[dict[str, Any]] = []
     if isinstance(raw, list):
@@ -317,7 +388,7 @@ def plan_is_thin(study: dict[str, Any] | None) -> bool:
     for week in weeks:
         requirements = [str(item).strip() for item in (week.get("requirements") or []) if str(item).strip()]
         title = str(week.get("title") or "")
-        if not requirements or _PLACEHOLDER_TITLE.search(title):
+        if not requirements or _shallow_requirement(requirements[0]) or _PLACEHOLDER_TITLE.search(title):
             weak += 1
     return weak * 2 >= len(weeks)
 
@@ -371,7 +442,7 @@ async def propose_week_specs(goal: GoalRow, client: Any) -> list[dict[str, Any]]
             f"检索摘录：\n{evidence or '（这次没有检索到摘录）'}"
         ),
         temperature=0.2,
-        max_tokens=4096,
+        max_tokens=min(8192, max(4096, count * 700)),
     )
     return normalize_week_specs(data if isinstance(data, dict) else {}, count, evidence)
 
