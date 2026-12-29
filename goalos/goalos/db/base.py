@@ -57,6 +57,10 @@ async def init_db() -> None:
                 except Exception:
                     pass
 
+    from goalos.db.seed import ensure_demo_user
+
+    await ensure_demo_user()
+
 
 async def get_session() -> AsyncGenerator[AsyncSession, None]:
     async with SessionLocal() as session:

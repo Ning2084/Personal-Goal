@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 import urllib.error
 import urllib.request
 
 BASE = "http://127.0.0.1:8000"
+DEMO_PASSWORD = os.environ.get("GOALOS_DEMO_PASSWORD", "goalos-demo")
 steps: list[tuple[str, bool, str]] = []
 
 
@@ -48,7 +50,7 @@ def main() -> int:
 
     login = step(
         "login",
-        lambda: req("POST", "/api/auth/login", body={"email": "demo@goalos.local", "password": "demo"}),
+        lambda: req("POST", "/api/auth/login", body={"email": "demo@goalos.local", "password": DEMO_PASSWORD}),
     )
     if not login:
         return 1

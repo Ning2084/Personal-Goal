@@ -2,7 +2,7 @@
 
 GoalOS 是面向长期个人目标的 Agent Harness。它负责规划、在固定技术栈上执行，并把结果送到 Web 控制台和收件箱。
 
-默认开启登录。在控制台注册页创建账号。密钥只放在 `goalos/.env`，不要提交到仓库。
+默认 `GOALOS_AUTH_REQUIRED=true`，不会创建演示用户，请在控制台注册页建账号。仅当该项为 `false` 时，启动会创建 `demo@goalos.local`，密码为 `GOALOS_DEMO_PASSWORD`（默认 `goalos-demo`，至少 8 位）。密钥只放在 `goalos/.env`，不要提交到仓库。
 
 ## 生活目标
 

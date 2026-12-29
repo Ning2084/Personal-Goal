@@ -74,7 +74,7 @@ docker compose up --build
 | Temporal UI | http://127.0.0.1:8088 |
 | Langfuse（profile） | http://127.0.0.1:3100 |
 
-演示账号：`demo@goalos.local` / `demo`
+演示账号：仅当 `GOALOS_AUTH_REQUIRED=false` 时自动创建 `demo@goalos.local`，密码为 `GOALOS_DEMO_PASSWORD`（默认 `goalos-demo`，至少 8 位）。该项为 `true` 时不创建该用户，请在 `/register` 注册。
 
 ## 启动强校验（`GOALOS_REQUIRE_STACK=true`）
 
