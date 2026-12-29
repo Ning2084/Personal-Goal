@@ -1,0 +1,28 @@
+stages:
+  - test
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+variables:
+  UV_LINK_MODE: copy
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+backend:
+  stage: test
+  image: python:3.12-slim
+  script:
+    - pip install --no-cache-dir uv
+    - cd goalos
+    - uv sync --extra dev --frozen
+    - uv run pytest -q
+
+web:
+  stage: test
+  image: node:22-bookworm
+  script:
+    - cd goalos/apps/web
+    - npm ci
+    - npx tsc --noEmit --pretty false
