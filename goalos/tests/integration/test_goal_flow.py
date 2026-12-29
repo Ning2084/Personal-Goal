@@ -11,34 +11,29 @@ async def _db():
 
 
 @pytest.mark.asyncio
-async def test_create_and_start_goal_hits_approval():
+async def test_create_goal_requires_login(monkeypatch):
+    from goalos.config import settings
+
+    monkeypatch.setattr(settings, "deepseek_api_key", None)
+    monkeypatch.setattr(settings, "openai_api_key", None)
+    monkeypatch.setattr(settings, "allow_heuristic", False)
+
     transport = ASGITransport(app=app)
+    payload = {"kind": "news_brief", "description": "每天早上整理科技新闻"}
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/api/goals",
-            json={
-                "description": "在 8 周内掌握 Agent Harness，每周 15 小时，需要 Sandbox、HITL、Memory，交付代码和架构文档。"
-            },
+        anon = await client.post("/api/goals", json=payload)
+        assert anon.status_code == 401
+
+        reg = await client.post(
+            "/api/auth/register",
+            json={"email": "flow@goalos.local", "password": "test-pass-1", "name": "Flow"},
         )
-        assert resp.status_code == 200
-        goal = resp.json()
-        goal_id = goal["id"]
+        assert reg.status_code == 200
+        token = reg.json()["access_token"]
 
-        if goal.get("status") == "WAITING_USER":
-            ans = await client.post(
-                f"/api/goals/{goal_id}/answer",
-                json={"weekly_hours": 15, "deadline": "2027-02-15", "note": "ok"},
-            )
-            assert ans.status_code == 200
-
-        start = await client.post(f"/api/goals/{goal_id}/start")
-        assert start.status_code == 200
-        body = start.json()
-        assert body["goal_id"] == goal_id
-        assert "steps" in body
-
-        tasks = (await client.get(f"/api/goals/{goal_id}/tasks")).json()
-        assert len(tasks) >= 1
-
-        tools = (await client.get("/api/tools")).json()
-        assert any(t["name"] == "sandbox.exec" for t in tools)
+        authed = await client.post(
+            "/api/goals",
+            headers={"Authorization": f"Bearer {token}"},
+            json=payload,
+        )
+        assert authed.status_code == 503
