@@ -19,8 +19,12 @@ KEY_RATE = "goalos:rate_limit:{user_id}:{tool_name}"
 KEY_WORKER_HB = "goalos:worker:{worker_id}:heartbeat"
 
 
+class RedisUnavailable(RuntimeError):
+    """验收：Redis 必须可用，禁止静默跳过。"""
+
+
 class RedisQueue:
-    """Redis Streams + key helpers per Harness §16."""
+    """Redis Streams + key helpers（Harness §16）。"""
 
     def __init__(self) -> None:
         self._client = None
@@ -33,6 +37,8 @@ class RedisQueue:
         if self._client is not None:
             return self._client
         if not self.enabled:
+            if settings.require_stack:
+                raise RedisUnavailable("验收要求 Redis（GOALOS_REDIS_ENABLED=true）")
             return None
         try:
             import redis
@@ -41,8 +47,10 @@ class RedisQueue:
             self._client.ping()
             return self._client
         except Exception as exc:  # noqa: BLE001
-            log.warning("Redis unavailable: %s", exc)
             self._client = None
+            if settings.require_stack:
+                raise RedisUnavailable(f"Redis 不可用: {exc}") from exc
+            log.warning("Redis unavailable (relaxed mode): %s", exc)
             return None
 
     def enqueue_task(self, task_id: str, goal_id: str, stream: str = STREAM_TASK_READY) -> bool:
@@ -82,8 +90,34 @@ class RedisQueue:
         client.publish(KEY_GOAL_STREAM.format(goal_id=goal_id), json.dumps(event, default=str))
         client.xadd(KEY_GOAL_STREAM.format(goal_id=goal_id) + ":log", {k: str(v) for k, v in event.items()})
 
+    def claim_once(self, key: str, ttl_seconds: int) -> bool:
+        """同一键在 ttl 内只成功一次。Redis 不可用时放行，避免把功能停死。"""
+        client = self.connect()
+        if not client:
+            return True
+        return bool(client.set(key, "1", nx=True, ex=ttl_seconds))
+
+    def remember_urls(self, goal_id: str, urls: list[str]) -> None:
+        client = self.connect()
+        clean = [u.strip() for u in urls if u and u.strip()]
+        if not client or not clean:
+            return
+        client.sadd(f"goalos:seen:{goal_id}", *clean)
+
+    def seen_urls(self, goal_id: str) -> set[str]:
+        client = self.connect()
+        if not client:
+            return set()
+        return set(client.smembers(f"goalos:seen:{goal_id}"))
+
+    def enqueue_mail(self, payload: dict[str, Any]) -> bool:
+        client = self.connect()
+        if not client:
+            return False
+        client.xadd("goalos:queue:mail", {k: str(v) for k, v in payload.items()})
+        return True
+
     def rate_limit(self, user_id: str, tool_name: str, limit: int = 60, window: int = 60) -> bool:
-        """Return True if allowed under rate limit."""
         client = self.connect()
         if not client:
             return True

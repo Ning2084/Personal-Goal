@@ -45,12 +45,14 @@ class GoalRow(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: _sid("goal"))
     user_id: Mapped[str] = mapped_column(String(64), default="usr_demo")
     workspace_id: Mapped[str] = mapped_column(String(64), ForeignKey("workspaces.id"))
+    kind: Mapped[str] = mapped_column(String(64), default="news_brief", index=True)
     title: Mapped[str] = mapped_column(String(512))
     description: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(32), default="DRAFT")
     deadline: Mapped[str | None] = mapped_column(String(64), nullable=True)
     weekly_hours: Mapped[float | None] = mapped_column(Float, nullable=True)
     current_level: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    life_config: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     deliverables: Mapped[list[Any]] = mapped_column(JSON, default=list)
     constraints: Mapped[list[Any]] = mapped_column(JSON, default=list)
     acceptance_criteria: Mapped[list[Any]] = mapped_column(JSON, default=list)
@@ -160,6 +162,8 @@ class MemoryRow(Base):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: _sid("mem"))
     goal_id: Mapped[str] = mapped_column(String(64), index=True)
+    task_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    namespace: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     layer: Mapped[str] = mapped_column(String(32))
     content: Mapped[str] = mapped_column(Text)
     source: Mapped[str | None] = mapped_column(String(512), nullable=True)
@@ -206,4 +210,33 @@ class EventRow(Base):
     kind: Mapped[str] = mapped_column(String(64))
     message: Mapped[str] = mapped_column(Text)
     payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class ChatMessageRow(Base):
+    """每个 Goal 专属 LLM 对话历史（DeepSeek，跨会话保留）。"""
+
+    __tablename__ = "chat_messages"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: _sid("chat"))
+    goal_id: Mapped[str] = mapped_column(String(64), index=True)
+    role: Mapped[str] = mapped_column(String(32))  # user | assistant | system
+    content: Mapped[str] = mapped_column(Text)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class LifeResultRow(Base):
+    """周期结果收件箱。历史条目全部保留，不按条数删除。"""
+
+    __tablename__ = "life_results"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: _sid("res"))
+    user_id: Mapped[str] = mapped_column(String(64), index=True)
+    goal_id: Mapped[str] = mapped_column(String(64), index=True)
+    kind: Mapped[str] = mapped_column(String(64), default="news_brief")
+    title: Mapped[str] = mapped_column(String(512))  # 任务名_时间戳
+    summary: Mapped[str] = mapped_column(Text, default="")
+    body: Mapped[str] = mapped_column(Text, default="")
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

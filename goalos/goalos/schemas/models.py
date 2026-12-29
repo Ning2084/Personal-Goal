@@ -10,12 +10,14 @@ from .enums import (
     ActionType,
     ApprovalStatus,
     ArtifactStatus,
+    GoalKind,
     GoalStatus,
     MemoryLayer,
     PolicyDecision,
     RiskLevel,
     RunStatus,
     TaskStatus,
+    ToneStyle,
 )
 
 
@@ -24,11 +26,13 @@ def _id(prefix: str) -> str:
 
 
 class GoalCreate(BaseModel):
+    kind: GoalKind
     title: str | None = None
     description: str
     deadline: str | None = None
     weekly_hours: float | None = None
     current_level: dict[str, Any] = Field(default_factory=dict)
+    life_config: dict[str, Any] = Field(default_factory=dict)
     deliverables: list[str] = Field(default_factory=list)
     constraints: list[str] = Field(default_factory=list)
     acceptance_criteria: list[str] = Field(default_factory=list)
@@ -39,22 +43,26 @@ class GoalCreate(BaseModel):
 
 
 class GoalUpdate(BaseModel):
+    """任务编辑载荷；status / created_at 不在此修改（由 start/pause 等状态机接口变更）。"""
+
     title: str | None = None
     description: str | None = None
     deadline: str | None = None
     constraints: list[str] | None = None
     acceptance_criteria: list[str] | None = None
-    status: GoalStatus | None = None
+    life_config: dict[str, Any] | None = None
 
 
 class GoalOut(BaseModel):
     id: str
+    kind: GoalKind
     title: str
     description: str
     status: GoalStatus
     deadline: str | None = None
     weekly_hours: float | None = None
     current_level: dict[str, Any] = Field(default_factory=dict)
+    life_config: dict[str, Any] = Field(default_factory=dict)
     deliverables: list[str] = Field(default_factory=list)
     constraints: list[str] = Field(default_factory=list)
     acceptance_criteria: list[str] = Field(default_factory=list)
@@ -65,8 +73,11 @@ class GoalOut(BaseModel):
     updated_at: datetime
     completed_evidence: list[str] = Field(default_factory=list)
     open_items: list[str] = Field(default_factory=list)
+    clarifying_questions: list[str] = Field(default_factory=list)
     token_budget: int = 50_000
     tokens_used: int = 0
+    tone: ToneStyle | None = None
+    memory_namespace: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -96,6 +107,36 @@ class TaskCreate(BaseModel):
     estimated_minutes: int | None = None
 
 
+class ChatMessageCreate(BaseModel):
+    content: str = Field(min_length=1, max_length=8000)
+
+
+class ChatMessageOut(BaseModel):
+    id: str
+    goal_id: str
+    role: str
+    content: str
+    created_at: datetime
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    model_config = {"from_attributes": True}
+
+
+class GoalRefineRequest(BaseModel):
+    """大任务下的细化调整：自然语言指令，可落子任务。"""
+
+    instruction: str = Field(min_length=1, max_length=4000)
+    create_subtask: bool = True
+    update_description: bool = False
+
+
+class ActivateLifeGoalRequest(BaseModel):
+    kind: GoalKind
+    description: str | None = None
+    title: str | None = None
+    auto_start: bool = False
+
+
 class TaskOut(BaseModel):
     id: str
     goal_id: str
@@ -113,6 +154,33 @@ class TaskOut(BaseModel):
     retry_count: int = 0
 
     model_config = {"from_attributes": True}
+
+
+class GoalRefineOut(BaseModel):
+    goal: GoalOut
+    reply: str
+    subtask: TaskOut | None = None
+    applied: dict[str, Any] = Field(default_factory=dict)
+
+
+class LifeResultOut(BaseModel):
+    id: str
+    user_id: str
+    goal_id: str
+    kind: str
+    title: str
+    summary: str
+    body: str = ""
+    read_at: datetime | None = None
+    created_at: datetime
+    is_read: bool = False
+    goal_title: str | None = None
+
+    model_config = {"from_attributes": True}
+
+
+class InboxBatchDelete(BaseModel):
+    ids: list[str] = Field(default_factory=list)
 
 
 class RunOut(BaseModel):
@@ -149,6 +217,12 @@ class ApprovalOut(BaseModel):
     created_at: datetime
     decided_at: datetime | None = None
     comment: str | None = None
+    # 面向用户的补充说明（列表接口填充）
+    goal_title: str | None = None
+    goal_kind: str | None = None
+    task_title: str | None = None
+    risk_summary: str | None = None
+    action_summary: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -159,11 +233,15 @@ class MemoryCreate(BaseModel):
     source: str | None = None
     importance: float = 0.5
     metadata: dict[str, Any] = Field(default_factory=dict)
+    task_id: str | None = None
+    namespace: str | None = None
 
 
 class MemoryOut(BaseModel):
     id: str
     goal_id: str
+    task_id: str | None = None
+    namespace: str | None = None
     layer: MemoryLayer
     content: str
     source: str | None = None
@@ -212,6 +290,8 @@ class AgentAction(BaseModel):
     requires_approval: bool = False
     success_criteria: list[str] = Field(default_factory=list)
     agent_name: str | None = None
+    # builtin：启动/生成等内置流程；chat：会话中发起，仍需人工审批
+    approval_source: str = "builtin"
 
 
 class PolicyResult(BaseModel):

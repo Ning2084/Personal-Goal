@@ -10,6 +10,97 @@ from goalos.schemas.enums import ActionType, RiskLevel, TaskStatus
 from goalos.schemas.models import AgentAction, GoalParsed
 
 
+_ACTION_TYPES = (
+    "READ_CONTEXT",
+    "READ_WORKSPACE",
+    "SEARCH",
+    "DELEGATE_AGENT",
+    "CREATE_TASK",
+    "UPDATE_TASK",
+    "EXECUTE_SANDBOX",
+    "WRITE_WORKSPACE",
+    "CREATE_ARTIFACT",
+    "REQUEST_USER_INPUT",
+    "REQUEST_APPROVAL",
+    "RUN_VERIFIER",
+    "REPLAN",
+    "PAUSE_GOAL",
+    "COMPLETE_GOAL",
+    "tool_call",
+)
+
+
+def _loads_json_loose(content: str) -> dict[str, Any]:
+    """解析模型返回的 JSON：去 markdown 围栏、取首个对象、允许字符串内控制字符。"""
+    text = (content or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
+    start = text.find("{")
+    if start < 0:
+        raise ValueError("模型未返回 JSON 对象")
+    chunk = text[start:]
+    chunk = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", chunk)
+    decoder = json.JSONDecoder(strict=False)
+    try:
+        data, _ = decoder.raw_decode(chunk)
+    except json.JSONDecodeError:
+        end = chunk.rfind("}")
+        if end < 0:
+            raise
+        data, _ = decoder.raw_decode(chunk[: end + 1])
+    if not isinstance(data, dict):
+        raise ValueError(f"模型未返回 JSON 对象: {type(data).__name__}")
+    return data
+
+
+def _normalize_agent_action(data: dict[str, Any]) -> dict[str, Any]:
+    """把 DeepSeek 等模型的别名/嵌套结构归一成 AgentAction 字段。"""
+    # 常见包装
+    for key in ("action", "result", "data", "response", "decision"):
+        inner = data.get(key)
+        if isinstance(inner, dict) and (
+            "action_type" in inner or "tool_name" in inner or inner.get("type") in _ACTION_TYPES
+        ):
+            data = dict(inner)
+            break
+
+    if "action_type" not in data:
+        alias = data.get("type") or data.get("action") or data.get("name") or data.get("actionType")
+        if isinstance(alias, str) and alias not in ("json_object", "object", "json", "string", "array"):
+            data["action_type"] = alias
+        elif isinstance(data.get("tool_name"), str):
+            tool = data["tool_name"]
+            tool_map = {
+                "search.web": "SEARCH",
+                "sandbox.exec": "EXECUTE_SANDBOX",
+                "workspace.write": "WRITE_WORKSPACE",
+                "workspace.read": "READ_WORKSPACE",
+                "artifact.create": "CREATE_ARTIFACT",
+                "task.update": "UPDATE_TASK",
+            }
+            data["action_type"] = tool_map.get(tool, "tool_call")
+
+    if not data.get("reason"):
+        data["reason"] = (
+            data.get("explanation")
+            or data.get("rationale")
+            or data.get("thought")
+            or data.get("message")
+            or "LLM action"
+        )
+
+    # 若仍像 response_format 回显，无法当作动作
+    if data.get("action_type") in (None, "json_object", "object", "json"):
+        raise ValueError(f"无法从模型输出解析 action_type: {list(data.keys())}")
+
+    if "arguments" not in data or not isinstance(data.get("arguments"), dict):
+        args = data.get("args") or data.get("params") or data.get("parameters")
+        data["arguments"] = args if isinstance(args, dict) else {}
+
+    return data
+
+
 class ModelAdapter(ABC):
     @abstractmethod
     async def complete_json(self, system: str, user: str) -> dict[str, Any]:
@@ -17,17 +108,65 @@ class ModelAdapter(ABC):
 
     async def parse_goal(self, text: str) -> GoalParsed:
         data = await self.complete_json(
-            "You extract structured personal goals as JSON.",
+            (
+                "You extract structured personal goals. "
+                "Return ONE JSON object with exactly these keys: "
+                "title (string), description (string), deadline (string|null), "
+                "weekly_hours (number|null), current_level (object), "
+                "deliverables (string[]), constraints (string[]), "
+                "acceptance_criteria (string[]), background (string|null), "
+                "clarifying_questions (string[]). "
+                "Use Chinese for user-facing string values when the input is Chinese. "
+                "clarifying_questions: only ask if critical fields are missing "
+                "(deadline/weekly hours/scope); max 3; otherwise return []. "
+                "Do not wrap in markdown. Do not add extra keys."
+            ),
             text,
         )
+        # DeepSeek 等模型偶发用 goal/timeframe 等别名，做轻量归一化
+        if "title" not in data and isinstance(data.get("goal"), str):
+            data["title"] = data["goal"]
+        if "description" not in data or not data.get("description"):
+            data["description"] = text.strip()
+        if data.get("weekly_hours") is None:
+            wh = data.get("hours_per_week") or data.get("weeklyHours")
+            if wh is not None:
+                data["weekly_hours"] = wh
         return GoalParsed.model_validate(data)
 
     async def decide_action(self, context: dict[str, Any]) -> AgentAction:
-        data = await self.complete_json(
-            "You are GoalOS Goal Manager. Return ONE structured action JSON.",
-            json.dumps(context, ensure_ascii=False, default=str),
+        schema_hint = (
+            "You are GoalOS Goal Manager. Return ONE JSON object for the next action. "
+            "Required keys: action_type (string), reason (string). "
+            f"action_type MUST be one of: {', '.join(_ACTION_TYPES)}. "
+            "Optional keys: task_id, tool_name, arguments (object), expected_outcome, "
+            "risk_level (low|medium|high|critical), requires_approval (boolean), "
+            "success_criteria (string[]), agent_name. "
+            "If no real tasks exist, prefer action_type=REPLAN. "
+            "If waiting for approvals, prefer PAUSE_GOAL. "
+            "Prefer executing existing READY tasks via tool_name + task_id. "
+            "CREATE_TASK must include a concrete Chinese title in arguments.title; never create empty/New task. "
+            "Do NOT return response_format metadata. Do NOT wrap in markdown."
         )
-        return AgentAction.model_validate(data)
+        raw = await self.complete_json(
+            schema_hint,
+            json.dumps(context, ensure_ascii=False, default=str)[:12000],
+        )
+        try:
+            data = _normalize_agent_action(raw)
+            return AgentAction.model_validate(data)
+        except Exception:
+            # 模型输出失控时：用确定性规划器走一步，避免 Temporal 整轮失败
+            import logging
+
+            logging.getLogger("goalos.adapter").warning(
+                "LLM action invalid keys=%s; falling back to heuristic step",
+                list(raw.keys()) if isinstance(raw, dict) else type(raw),
+            )
+            fallback = HeuristicAdapter()._decide_heuristic(
+                json.dumps(context, ensure_ascii=False, default=str)
+            )
+            return AgentAction.model_validate(fallback)
 
 
 class HeuristicAdapter(ModelAdapter):
@@ -39,47 +178,19 @@ class HeuristicAdapter(ModelAdapter):
         return self._decide_heuristic(user)
 
     def _parse_goal_heuristic(self, text: str) -> dict[str, Any]:
-        weeks = None
-        m = re.search(r"(\d+)\s*周", text)
-        if m:
-            weeks = int(m.group(1))
-        hours = None
-        m = re.search(r"每周.*?(\d+)\s*小时", text)
-        if m:
-            hours = float(m.group(1))
-
-        deliverables = []
-        for key in ["代码", "架构文档", "演示", "面试", "报告", "实验"]:
-            if key in text:
-                deliverables.append(key)
-
-        criteria = [
-            "可以创建一个长期 Goal",
-            "Agent 能够自主拆解任务",
-            "任务状态可以持久化",
-            "Agent 可以暂停和恢复",
-            "工具调用支持权限策略",
-            "高风险工具调用需要人工审批",
-            "最终结果可以通过 Verifier 验证",
-        ]
-        title = text.strip().split("\n")[0][:80] or "Untitled Goal"
-        clarifying = []
-        if not hours:
-            clarifying.append("每周可投入多少小时？")
-        if "截止" not in text and not weeks:
-            clarifying.append("目标的截止日期是什么？")
-
+        title = text.strip().split("\n")[0][:80] or "生活任务"
+        # 旧 Agent Harness 启发式已移除；仅做轻量标题/背景抽取，kind 由 API 强制指定
         return {
-            "title": title if len(title) > 8 else "Personal Goal",
+            "title": title if len(title) > 4 else "生活订阅任务",
             "description": text.strip(),
             "deadline": None,
-            "weekly_hours": hours,
+            "weekly_hours": None,
             "current_level": {},
-            "deliverables": deliverables or ["可运行系统", "架构文档", "演示材料"],
-            "constraints": ["使用 Python"] if "Python" in text or "python" in text.lower() else [],
-            "acceptance_criteria": criteria,
+            "deliverables": [],
+            "constraints": [],
+            "acceptance_criteria": [],
             "background": text.strip()[:500],
-            "clarifying_questions": clarifying,
+            "clarifying_questions": [],
         }
 
     def _decide_heuristic(self, user: str) -> dict[str, Any]:
@@ -294,34 +405,36 @@ class HeuristicAdapter(ModelAdapter):
 """
 
 
-class OpenAIAdapter(ModelAdapter):
-    def __init__(self) -> None:
-        from openai import AsyncOpenAI
+class DeepSeekAdapter(ModelAdapter):
+    """所有功能调用经 DeepSeek API Key（GOALOS_DEEPSEEK_*）。"""
 
-        kwargs: dict[str, Any] = {"api_key": settings.openai_api_key}
-        if settings.openai_base_url:
-            kwargs["base_url"] = settings.openai_base_url
-        self.client = AsyncOpenAI(**kwargs)
-        self.model = settings.openai_model
+    def __init__(self) -> None:
+        from goalos.llm.deepseek import get_deepseek_client
+
+        self._ds = get_deepseek_client()
+        self.model = self._ds.model
 
     async def complete_json(self, system: str, user: str) -> dict[str, Any]:
-        resp = await self.client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": system + " Respond with JSON only."},
-                {"role": "user", "content": user},
-            ],
-            response_format={"type": "json_object"},
-            temperature=0.2,
-        )
-        content = resp.choices[0].message.content or "{}"
-        return json.loads(content)
+        return await self._ds.complete_json(system, user)
+
+
+# 兼容旧引用名
+OpenAIAdapter = DeepSeekAdapter
 
 
 def get_adapter() -> ModelAdapter:
-    if settings.openai_api_key:
+    """功能调用必须走 DeepSeek；仅 GOALOS_ALLOW_HEURISTIC=true 才允许启发式。"""
+    if settings.deepseek_configured:
         try:
-            return OpenAIAdapter()
-        except Exception:
-            return HeuristicAdapter()
-    return HeuristicAdapter()
+            return DeepSeekAdapter()
+        except Exception as exc:
+            if settings.allow_heuristic:
+                return HeuristicAdapter()
+            raise RuntimeError(f"DeepSeek Adapter 初始化失败，禁止启发式降级: {exc}") from exc
+    if settings.allow_heuristic:
+        return HeuristicAdapter()
+    raise RuntimeError(
+        "缺少 DeepSeek API Key。请配置 GOALOS_DEEPSEEK_API_KEY"
+        "（或兼容旧项 GOALOS_OPENAI_API_KEY）。"
+        "所有功能调用须经 DeepSeek；临时演示可设 GOALOS_ALLOW_HEURISTIC=true"
+    )

@@ -1,3 +1,3 @@
-from .trace import TraceCollector
+from goalos.observability.trace import get_traces
 
-__all__ = ["TraceCollector"]
+__all__ = ["get_traces"]

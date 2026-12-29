@@ -11,23 +11,31 @@ log = logging.getLogger("goalos.observability")
 
 
 class TraceCollector:
-    """
-    Observability: Langfuse is the primary sink (Harness §20 / §23).
-    Local session buffer mirrors Session → Trace → Span for the Web console.
-    Uses Langfuse Python SDK v3+ observation API.
-    """
+    """验收：Langfuse 为主观测；并打 OpenTelemetry span。本地 buffer 仅作 UI 镜像。"""
 
     def __init__(self) -> None:
         self.sessions: dict[str, dict[str, Any]] = {}
         self._langfuse = None
         self._active: dict[str, Any] = {}
+        self._tracer = None
+        self._otel_spans: dict[str, Any] = {}
+        if settings.otel_enabled:
+            try:
+                from goalos.observability.otel_setup import get_tracer
+
+                self._tracer = get_tracer("goalos.agent")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("OTel tracer unavailable: %s", exc)
         self._init_langfuse()
 
     def _init_langfuse(self) -> None:
         if not settings.langfuse_enabled:
             return
         if not settings.langfuse_public_key or not settings.langfuse_secret_key:
-            log.info("Langfuse enabled but keys missing — local buffer only until keys are set")
+            msg = "Langfuse Key 未配置"
+            if settings.require_stack:
+                raise RuntimeError(f"{msg}；验收禁止仅本地 buffer")
+            log.warning("%s — relaxed 模式仅本地 buffer", msg)
             return
         try:
             from langfuse import Langfuse
@@ -39,12 +47,55 @@ class TraceCollector:
             )
             log.info("Langfuse client connected host=%s", settings.langfuse_host)
         except Exception as exc:  # noqa: BLE001
+            if settings.require_stack:
+                raise RuntimeError(f"Langfuse 初始化失败: {exc}") from exc
             log.warning("Langfuse init failed: %s", exc)
             self._langfuse = None
 
+    def _redis_key(self, goal_id: str) -> str:
+        return f"goalos:trace:{goal_id}"
+
+    def _persist_session(self, goal_id: str) -> None:
+        """跨进程：Worker 写追踪，API 读 Redis 镜像。"""
+        if not settings.redis_enabled:
+            return
+        session = self.sessions.get(goal_id)
+        if not session:
+            return
+        try:
+            from goalos.queue import redis_queue
+            import json
+
+            client = redis_queue.connect()
+            if client:
+                client.set(self._redis_key(goal_id), json.dumps(session, ensure_ascii=False, default=str), ex=86400 * 7)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("trace redis persist failed: %s", exc)
+
+    def _load_redis_session(self, goal_id: str) -> dict[str, Any] | None:
+        if not settings.redis_enabled:
+            return None
+        try:
+            from goalos.queue import redis_queue
+            import json
+
+            client = redis_queue.connect()
+            if not client:
+                return None
+            raw = client.get(self._redis_key(goal_id))
+            if not raw:
+                return None
+            data = json.loads(raw)
+            if isinstance(data, dict) and "traces" in data:
+                return data
+        except Exception as exc:  # noqa: BLE001
+            log.debug("trace redis load failed: %s", exc)
+        return None
+
     def ensure_session(self, goal_id: str) -> dict[str, Any]:
         if goal_id not in self.sessions:
-            self.sessions[goal_id] = {"goal_id": goal_id, "traces": []}
+            cached = self._load_redis_session(goal_id)
+            self.sessions[goal_id] = cached or {"goal_id": goal_id, "traces": []}
         return self.sessions[goal_id]
 
     def start_trace(self, goal_id: str, run_id: str, agent_name: str) -> str:
@@ -61,6 +112,13 @@ class TraceCollector:
                 "cost": 0.0,
             }
         )
+        self._persist_session(goal_id)
+        if self._tracer:
+            span = self._tracer.start_span(f"goal:{goal_id}")
+            span.set_attribute("goal_id", goal_id)
+            span.set_attribute("run_id", run_id)
+            span.set_attribute("agent_name", agent_name)
+            self._otel_spans[trace_id] = span
         if self._langfuse:
             try:
                 obs = self._langfuse.start_observation(
@@ -110,6 +168,13 @@ class TraceCollector:
                 tr["tokens"] = int(tr.get("tokens") or 0) + tokens
                 tr["cost"] = float(tr.get("cost") or 0.0) + cost
                 break
+        self._persist_session(goal_id)
+
+        parent_otel = self._otel_spans.get(trace_id)
+        if self._tracer and parent_otel is not None:
+            with self._tracer.start_as_current_span(f"{kind}:{name}", context=None) as child:
+                child.set_attribute("kind", kind)
+                child.set_attribute("tokens", tokens)
 
         parent = self._active.get(trace_id)
         if self._langfuse and parent is not None:
@@ -121,8 +186,6 @@ class TraceCollector:
                 )
                 if hasattr(child, "end"):
                     child.end()
-                elif hasattr(child, "update"):
-                    child.update(output=payload or {})
             except Exception as exc:  # noqa: BLE001
                 log.debug("langfuse child observation failed: %s", exc)
 
@@ -134,6 +197,12 @@ class TraceCollector:
             except Exception:  # noqa: BLE001
                 pass
             self._active.pop(trace_id, None)
+        for span in list(self._otel_spans.values()):
+            try:
+                span.end()
+            except Exception:  # noqa: BLE001
+                pass
+        self._otel_spans.clear()
         if self._langfuse:
             try:
                 self._langfuse.flush()
@@ -141,7 +210,27 @@ class TraceCollector:
                 pass
 
     def get_session(self, goal_id: str) -> dict[str, Any]:
+        # API 进程优先读 Redis（Worker 写入的镜像）
+        cached = self._load_redis_session(goal_id)
+        local = self.sessions.get(goal_id)
+        if cached and local:
+            # 合并：取 traces 更长的一侧
+            if len(cached.get("traces") or []) >= len(local.get("traces") or []):
+                self.sessions[goal_id] = cached
+                return cached
+            return local
+        if cached:
+            self.sessions[goal_id] = cached
+            return cached
         return self.ensure_session(goal_id)
 
 
-traces = TraceCollector()
+# 延迟初始化：测试可先设 require_stack=false
+traces: TraceCollector | None = None
+
+
+def get_traces() -> TraceCollector:
+    global traces
+    if traces is None:
+        traces = TraceCollector()
+    return traces

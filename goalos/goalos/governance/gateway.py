@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -10,7 +11,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from goalos.agents.multi import MultiAgentOrchestrator
 from goalos.agents.researcher import ResearchAgent
-from goalos.db.models import ApprovalRow, ArtifactRow, EvidenceRow, EventRow, MemoryRow, TaskRow, ToolCallRow
+from goalos.db.models import (
+    ApprovalRow,
+    ArtifactRow,
+    EvidenceRow,
+    EventRow,
+    GoalRow,
+    MemoryRow,
+    TaskRow,
+    ToolCallRow,
+)
 from goalos.governance.policy import PolicyEngine
 from goalos.governance.registry import ToolRegistry, default_registry
 from goalos.memory.service import MemoryService
@@ -38,8 +48,20 @@ class ToolGateway:
         self.researcher = ResearchAgent()
         self._sandbox_by_goal: dict[str, str] = {}
 
-    def check_policy(self, action: AgentAction, authorization_scope: list[str]) -> PolicyResult:
-        return self.policy.evaluate(action, authorization_scope)
+    def check_policy(
+        self,
+        action: AgentAction,
+        authorization_scope: list[str],
+        *,
+        goal_kind: str | None = None,
+        approval_source: str | None = None,
+    ) -> PolicyResult:
+        return self.policy.evaluate(
+            action,
+            authorization_scope,
+            goal_kind=goal_kind,
+            approval_source=approval_source,
+        )
 
     async def execute(
         self,
@@ -54,8 +76,24 @@ class ToolGateway:
         if modified_arguments:
             args.update(modified_arguments)
 
-        policy = self.check_policy(action, authorization_scope or [])
+        goal_row = await self.session.get(GoalRow, goal_id)
+        goal_kind = getattr(goal_row, "kind", None) if goal_row else None
+        policy = self.check_policy(
+            action,
+            authorization_scope or [],
+            goal_kind=goal_kind,
+            approval_source=getattr(action, "approval_source", None),
+        )
         if policy.decision == PolicyDecision.DENY:
+            self.session.add(
+                EventRow(
+                    goal_id=goal_id,
+                    kind="policy_deny",
+                    message=policy.reason or "policy deny",
+                    payload={"tool": str(action.tool_name or action.action_type)},
+                )
+            )
+            await self.session.flush()
             return {"ok": False, "error": policy.reason, "policy": policy.model_dump()}
         if policy.decision == PolicyDecision.ASK and not approved:
             approval = await self.create_approval(goal_id, action, policy, run_id=run_id)
@@ -71,9 +109,20 @@ class ToolGateway:
             await self.session.execute(select(ToolCallRow).where(ToolCallRow.idempotency_key == idem_key))
         ).scalar_one_or_none()
         if existing:
+            self.session.add(
+                EventRow(
+                    goal_id=goal_id,
+                    kind="idempotent_hit",
+                    message=f"Idempotent replay {existing.tool_name}",
+                    payload={"tool": existing.tool_name, "tool_call_id": existing.id},
+                )
+            )
+            await self.session.flush()
             return {"ok": True, "idempotent_replay": True, "result": existing.result, "tool_call_id": existing.id}
 
+        started = time.perf_counter()
         result = await self._dispatch(goal_id, action, args)
+        result["duration_ms"] = int((time.perf_counter() - started) * 1000)
         row = ToolCallRow(
             goal_id=goal_id,
             run_id=run_id,
@@ -105,14 +154,18 @@ class ToolGateway:
         policy: PolicyResult,
         run_id: str | None = None,
     ) -> ApprovalRow:
+        tool = str(action.tool_name or action.action_type)
+        args = dict(action.arguments or {})
+        args["approval_source"] = (getattr(action, "approval_source", None) or "builtin").strip().lower()
+        human_reason = _human_approval_reason(tool, args, action.reason)
         row = ApprovalRow(
             goal_id=goal_id,
             task_id=action.task_id,
             run_id=run_id,
-            tool_name=str(action.tool_name or action.action_type),
-            arguments=action.arguments or {},
+            tool_name=tool,
+            arguments=args,
             risk_level=str(policy.risk_level.value if isinstance(policy.risk_level, RiskLevel) else policy.risk_level),
-            reason=policy.reason or action.reason,
+            reason=human_reason,
             status=ApprovalStatus.PENDING.value,
             expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
         )
@@ -121,8 +174,8 @@ class ToolGateway:
             EventRow(
                 goal_id=goal_id,
                 kind="approval_requested",
-                message=f"Approval required for {row.tool_name}",
-                payload={"approval_id": None},
+                message=human_reason,
+                payload={"approval_id": None, "tool_name": tool},
             )
         )
         await self.session.flush()
@@ -247,3 +300,33 @@ class ToolGateway:
     def _idempotency_key(goal_id: str, tool_name: str, args: dict[str, Any]) -> str:
         raw = json.dumps({"g": goal_id, "t": tool_name, "a": args}, sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _human_approval_reason(tool: str, args: dict[str, Any], action_reason: str | None) -> str:
+    """生成用户可读的审批原因（非 Casbin 内部术语）。"""
+    cmd = str(args.get("command") or args.get("cmd") or "").strip()
+    path = str(args.get("path") or "").strip()
+    query = str(args.get("query") or "").strip()
+    if tool in ("sandbox.exec", "EXECUTE_SANDBOX") or tool.startswith("EXECUTE_"):
+        detail = f"将在隔离沙箱中执行命令：{cmd}" if cmd else "将在隔离沙箱中执行命令"
+        why = (action_reason or "").strip() or "推进任务时需要运行代码/命令"
+        return f"{why}。{detail}。该操作可能影响运行环境，需你确认是否批准。"
+    if tool == "network.request":
+        return f"Agent 申请发起外网请求（{query or path or '未注明目标'}）。外网访问属于高风险，需你确认是否批准。"
+    why = (action_reason or "").strip() or f"Agent 申请执行工具「{tool}」"
+    return f"{why}。该操作被策略标记为需人工确认，请批准或拒绝。"
+
+
+def _human_approval_reason(tool: str, args: dict[str, Any], action_reason: str | None) -> str:
+    """生成用户可读的审批原因（非 Casbin 内部术语）。"""
+    cmd = str(args.get("command") or args.get("cmd") or "").strip()
+    path = str(args.get("path") or "").strip()
+    query = str(args.get("query") or "").strip()
+    if tool in ("sandbox.exec", "EXECUTE_SANDBOX") or tool.startswith("EXECUTE_"):
+        detail = f"将在隔离沙箱中执行命令：{cmd}" if cmd else "将在隔离沙箱中执行命令"
+        why = (action_reason or "").strip() or "推进任务时需要运行代码/命令"
+        return f"{why}。{detail}。该操作可能影响运行环境，需你确认是否批准。"
+    if tool == "network.request":
+        return f"Agent 申请发起外网请求（{query or path or '未注明目标'}）。外网访问属于高风险，需你确认是否批准。"
+    why = (action_reason or "").strip() or f"Agent 申请执行工具「{tool}」"
+    return f"{why}。该操作被策略标记为需人工确认，请批准或拒绝。"

@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import shutil
 from pathlib import Path
 from typing import Any
 
 from goalos.config import settings
+
+log = logging.getLogger("goalos.workspace")
 
 
 class WorkspaceService:
@@ -75,3 +79,15 @@ class WorkspaceService:
         entry["latest"] = digest
         data["files"][relative] = entry
         manifest_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    def remove(self, goal_id: str) -> bool:
+        """删除任务对应的磁盘工作区（任务删除级联时调用）。"""
+        path = (self.root / goal_id).resolve()
+        root = self.root.resolve()
+        if not str(path).startswith(str(root)) or path == root:
+            return False
+        if not path.exists():
+            return False
+        shutil.rmtree(path, ignore_errors=True)
+        log.info("workspace removed goal=%s", goal_id)
+        return True

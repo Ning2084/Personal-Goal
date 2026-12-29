@@ -1,100 +1,116 @@
 # GoalOS
 
-**Personal Research and Project Execution Agent** — a durable Goal-driven Agent Harness aligned with `Personal Goal Harness.md` §23 tech stack.
+面向长期个人目标的 Agent Harness，对齐 `Personal_Goal_Harness.md` **§23 技术栈** 与 **§27 验收**。
 
-Users describe a long-horizon goal; GoalOS plans tasks, runs a ReAct loop, governs tools via **Casbin + Tool Gateway** (allow/deny/ask), executes in a **Docker Sandbox**, stores four-layer memory with **vector retrieval**, pauses for HITL approvals (including **edit-and-approve**), persists state in **PostgreSQL**, queues work on **Redis Streams**, recovers via **Temporal**, and observes runs with **Langfuse**. Goal completion requires the Verification Agent.
+**验收默认原则**：PostgreSQL / Redis / Docker Sandbox / Temporal / Langfuse / MCP / Casbin / LLM 为硬依赖；**禁止** subprocess、同步 Run、本地-only Trace、启发式 LLM 等静默降级。
 
-## Tech stack (§23)
+## 技术栈（验收默认）
 
-| Layer | Implementation |
-|------|----------------|
-| Frontend | Next.js 15 + React 19 + TypeScript + Tailwind (`apps/web`) |
-| Backend | Python 3.12, FastAPI, Pydantic |
-| Agent Loop | Custom ReAct (`goalos/agent_kernel`) |
-| Database | PostgreSQL 16 + pgvector extension |
-| Queue / realtime | Redis 7 Streams + Pub/Sub |
-| Durable execution | Temporal |
-| Policy | Casbin (`infra/casbin`) |
-| Tools | Tool Gateway + MCP registration (`mcp.*`) |
-| Sandbox | Docker (subprocess only if Docker binary missing) |
-| Observability | Langfuse SDK (+ local session buffer for UI) |
-| Auth | JWT (`/api/auth/*`) |
+| 层级 | 实现 |
+|------|------|
+| 前端 | Next.js 15 + React 19 + TypeScript + Tailwind + shadcn 风格组件 |
+| 后端 | Python 3.12、FastAPI、Pydantic |
+| Agent Loop | 自建 ReAct |
+| 数据库 | PostgreSQL 16 + **pgvector** |
+| 队列 | Redis Streams |
+| 长任务 | **Temporal**（`/start` `/resume` 仅走 Workflow） |
+| 策略 | **Casbin**（allow / deny / ask） |
+| 工具 | Tool Gateway + **MCP stdio** |
+| Sandbox | **仅 Docker** |
+| 观测 | **Langfuse** + **OpenTelemetry** |
+| 认证 | JWT（默认 `AUTH_REQUIRED=true`） |
 
-## Quick start (stack)
+## Docker 与启动命令
+
+### 1. 基础设施（必起）
 
 ```bash
 cd goalos
-cp .env.example .env
+copy .env.example .env
+# 编辑 .env：填写 DeepSeek / Langfuse Key
 
-# Infra: Postgres (pgvector) + Redis + Temporal
 docker compose up -d postgres redis temporal temporal-ui
-
-python -m venv .venv
-.\.venv\Scripts\activate   # Windows
-pip install -e ".[dev]"
-
-python -m goalos.services.api.main
-# optional workers
-python -m goalos.services.worker.main
-python -m goalos.services.temporal_worker.main
-
-# Frontend
-cd apps/web && npm install && npm run dev
 ```
 
-- API / docs: http://127.0.0.1:8000/docs  
-- Next.js console: http://127.0.0.1:3000  
-- Temporal UI: http://127.0.0.1:8088  
-- Langfuse (optional profile): `docker compose --profile observability up -d`
-
-Demo login (seeded): `demo@goalos.local` / `demo`
-
-Without an API key, GoalOS uses a deterministic heuristic planner (still exercises the full harness).
-
-## Tests
-
-Tests force SQLite + subprocess sandbox (no external infra required):
-
-```bash
-pytest -q
-```
-
-## Full compose
-
-```bash
-docker compose up --build
-```
-
-Langfuse self-host:
+可选 Langfuse 自建：
 
 ```bash
 docker compose --profile observability up -d
 ```
 
-## Layout
+### 2. 后端 API + Worker
+
+```bash
+python -m venv .venv
+.\.venv\Scripts\activate
+pip install -e ".[dev,openai]"
+
+# 验收栈强校验通过后才会监听端口
+python -m goalos.services.api.main
+
+# 另开终端
+python -m goalos.services.worker.main
+python -m goalos.services.temporal_worker.main
+```
+
+### 3. 前端
+
+```bash
+cd apps/web
+npm install
+npm run dev
+```
+
+### 4. 一键 Compose（含 api/worker/web）
+
+```bash
+docker compose up --build
+```
+
+| 服务 | 地址 |
+|------|------|
+| Next 控制台 | http://127.0.0.1:3000 |
+| API / OpenAPI | http://127.0.0.1:8000/docs |
+| Temporal UI | http://127.0.0.1:8088 |
+| Langfuse（profile） | http://127.0.0.1:3100 |
+
+演示账号：`demo@goalos.local` / `demo`
+
+## 启动强校验（`GOALOS_REQUIRE_STACK=true`）
+
+启动失败即退出（不降级）若缺少：
+
+- PostgreSQL 可达  
+- Redis PING  
+- Docker 可执行  
+- Temporal 可达  
+- Langfuse Public/Secret Key  
+- DeepSeek `GOALOS_DEEPSEEK_API_KEY`（功能调用唯一 LLM；可兼容旧名 `GOALOS_OPENAI_API_KEY`）  
+
+- Casbin 策略已加载  
+- MCP 至少一个 stdio server  
+
+测试豁免：`GOALOS_REQUIRE_STACK=false`（见 `tests/conftest.py`）。
+
+## 测试
+
+```bash
+pytest -q
+```
+
+## 目录
 
 ```text
 goalos/
   goalos/
-    agent_kernel/     # ReAct loop, checkpoints
-    agents/           # Planner, Research, Verifier, Multi-Agent
-    auth/             # JWT
-    governance/       # Registry, Casbin, Policy, Gateway, MCP
-    memory/           # 4-layer + embeddings
-    observability/    # Langfuse + local session
-    queue/            # Redis Streams
-    sandbox/          # Docker-first sandbox
-    services/api      # FastAPI
-    services/worker   # lease reclaim + Redis heartbeat
-    services/temporal_worker
-  apps/web            # Next.js console
-  apps/web-legacy     # static fallback
+    boot/                 # 验收栈强校验
+    agent_kernel/         # ReAct
+    governance/           # Casbin / Gateway / MCP
+    memory/               # 四层记忆 + pgvector
+    observability/        # Langfuse + OTel
+    sandbox/              # Docker Sandbox
+    services/api|worker|temporal_worker
+    mcp_servers/          # 内置 MCP echo（stdio）
+  apps/web                # Next.js 控制台
   infra/casbin|postgres|temporal|docker
-  tests/
 ```
-
-## Acceptance notes
-
-- Default runtime targets **PostgreSQL / Redis / Docker / Temporal / Langfuse / Casbin / MCP / Next.js** per harness §23.
-- `pytest` intentionally overrides to SQLite/subprocess so CI stays hermetic.
-- Set `GOALOS_LANGFUSE_PUBLIC_KEY` / `SECRET_KEY` to ship traces to Langfuse.

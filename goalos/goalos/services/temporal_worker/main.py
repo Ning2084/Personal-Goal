@@ -35,8 +35,10 @@ async def _run() -> None:
 
 
 def run() -> None:
+    from goalos.util.asyncio_windows import run_async
+
     logging.basicConfig(level=logging.INFO)
-    asyncio.run(_run())
+    run_async(_run())
 
 
 if __name__ == "__main__":

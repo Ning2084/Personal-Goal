@@ -24,11 +24,18 @@ from goalos.db.models import (
 from goalos.governance.gateway import ToolGateway
 from goalos.memory.service import MemoryService
 from goalos.model_adapters import get_adapter
-from goalos.observability.trace import traces
+from goalos.observability.trace import get_traces
 from goalos.schemas.enums import ActionType, ApprovalStatus, GoalStatus, RiskLevel, RunStatus, TaskStatus
 from goalos.schemas.models import AgentAction
 from goalos.util.time import is_expired, utcnow
 from goalos.workspace.service import WorkspaceService
+
+_PLACEHOLDER_TITLES = {"", "new task", "task", "untitled", "新任务"}
+
+
+def _is_real_task(task: dict[str, Any] | TaskRow) -> bool:
+    title = (task.get("title") if isinstance(task, dict) else task.title) or ""
+    return str(title).strip().lower() not in _PLACEHOLDER_TITLES
 
 
 class AgentRuntime:
@@ -54,11 +61,24 @@ class AgentRuntime:
         if goal.clarifying_questions and goal.status == GoalStatus.WAITING_USER.value:
             return {"goal_id": goal_id, "status": goal.status, "clarifying_questions": goal.clarifying_questions}
 
+        # 清理历史 LLM 产生的空标题占位任务，避免进度被稀释
+        for junk in (
+            await self.session.execute(select(TaskRow).where(TaskRow.goal_id == goal_id))
+        ).scalars().all():
+            if not _is_real_task(junk) and junk.status not in (
+                TaskStatus.SUCCEEDED.value,
+                TaskStatus.CANCELLED.value,
+                TaskStatus.SKIPPED.value,
+            ):
+                junk.status = TaskStatus.SKIPPED.value
+                junk.result_summary = "自动跳过无效占位任务"
+
         goal.status = GoalStatus.ACTIVE.value
         run = RunRow(goal_id=goal_id, status=RunStatus.RUNNING.value, agent_name="goal_manager", steps=[])
         self.session.add(run)
         await self.session.flush()
 
+        traces = get_traces()
         trace_id = traces.start_trace(goal_id, run.id, "goal_manager")
         max_steps = max_steps or settings.max_loop_steps
         steps: list[dict[str, Any]] = []
@@ -89,7 +109,7 @@ class AgentRuntime:
                 "step": step_idx,
             }
             action = await self.adapter.decide_action(context)
-            traces.add_span(goal_id, trace_id, "agent", "decide", action.model_dump())
+            get_traces().add_span(goal_id, trace_id, "agent", "decide", action.model_dump())
             goal.tokens_used += 200
 
             step_record = await self._handle_action(goal, run, action, trace_id)
@@ -112,10 +132,11 @@ class AgentRuntime:
                 break
 
         if goal.status == GoalStatus.ACTIVE.value:
-            # auto progress calc
+            # auto progress calc（忽略无标题占位任务）
             tasks = snapshot["tasks"] if steps else (await self._snapshot(goal))["tasks"]
-            done = sum(1 for t in tasks if t.get("status") == TaskStatus.SUCCEEDED.value)
-            goal.progress = round(done / max(1, len(tasks)), 3) if tasks else goal.progress
+            real = [t for t in tasks if _is_real_task(t)]
+            done = sum(1 for t in real if t.get("status") == TaskStatus.SUCCEEDED.value)
+            goal.progress = round(done / max(1, len(real)), 3) if real else goal.progress
 
         if run.status == RunStatus.RUNNING.value:
             run.status = RunStatus.SUCCEEDED.value if goal.status == GoalStatus.COMPLETED.value else RunStatus.SUCCEEDED.value
@@ -146,6 +167,7 @@ class AgentRuntime:
         args = dict(approval.arguments or {})
         if approval.edited_arguments:
             args.update(approval.edited_arguments)
+        args.pop("approval_source", None)
 
         action = AgentAction(
             action_type=ActionType.TOOL_CALL,
@@ -186,13 +208,24 @@ class AgentRuntime:
             plan = self.planner.plan(self._goal_dict(goal))
             await self._apply_plan(goal.id, plan)
             await mem.write(goal.id, "procedural", "Applied planner milestone/task template", source="planner", importance=0.7)
-            traces.add_span(goal.id, trace_id, "agent", "replan", plan)
+            get_traces().add_span(goal.id, trace_id, "agent", "replan", plan)
             self.session.add(EventRow(goal_id=goal.id, kind="replan", message="Plan generated", payload=plan))
             return {"state": "REFLECT", "action": at, "plan_tasks": len(plan["tasks"])}
 
         if at == "PAUSE_GOAL":
-            goal.status = GoalStatus.WAITING_APPROVAL.value if (await self._snapshot(goal))["pending_approvals"] else GoalStatus.PAUSED.value
-            return {"state": "PAUSE", "action": at, "pause": True}
+            snap = await self._snapshot(goal)
+            if snap["pending_approvals"]:
+                goal.status = GoalStatus.WAITING_APPROVAL.value
+                return {"state": "PAUSE", "action": at, "pause": True}
+            # 模型软暂停：停止本轮循环但保持 ACTIVE，避免「一点启动就变已暂停」；
+            # 仅当明确 force/user_requested 时才写入 PAUSED（用户点暂停走 API）。
+            force = bool((action.arguments or {}).get("force") or (action.arguments or {}).get("user_requested"))
+            if force:
+                goal.status = GoalStatus.PAUSED.value
+                return {"state": "PAUSE", "action": at, "pause": True}
+            if goal.status != GoalStatus.WAITING_APPROVAL.value:
+                goal.status = GoalStatus.ACTIVE.value
+            return {"state": "IDLE", "action": at, "pause": True, "soft": True}
 
         if at == "REQUEST_USER_INPUT":
             goal.status = GoalStatus.WAITING_USER.value
@@ -204,7 +237,7 @@ class AgentRuntime:
             goal.status = GoalStatus.VERIFYING.value
             snapshot = await self._snapshot(goal)
             result = self.verifier.verify(snapshot)
-            traces.add_span(goal.id, trace_id, "verifier", "verify", result.model_dump())
+            get_traces().add_span(goal.id, trace_id, "verifier", "verify", result.model_dump())
             self.session.add(
                 EvidenceRow(goal_id=goal.id, kind="verification", content=result.summary)
             )
@@ -239,13 +272,17 @@ class AgentRuntime:
             return {"state": "COMPLETE", "action": at, "completed": True, "verification": result.model_dump()}
 
         if at == "CREATE_TASK":
+            title = str(action.arguments.get("title") or "").strip()
+            if not title or title.lower() in {"new task", "task", "untitled", "新任务"}:
+                return {"state": "REFLECT", "action": at, "error": "忽略无标题占位任务"}
             task = TaskRow(
                 goal_id=goal.id,
-                title=action.arguments.get("title", "New task"),
+                title=title,
                 description=action.arguments.get("description"),
                 status=TaskStatus.READY.value,
                 required_agent=action.arguments.get("required_agent"),
                 acceptance_criteria=action.arguments.get("acceptance_criteria", []),
+                risk_level=str(action.arguments.get("risk_level") or "low"),
             )
             self.session.add(task)
             await self.session.flush()
@@ -253,7 +290,7 @@ class AgentRuntime:
 
         if at == "DELEGATE_AGENT":
             out = await self.multi.handoff(action.agent_name or action.arguments.get("agent_name", "researcher"), action.arguments)
-            traces.add_span(goal.id, trace_id, "agent", "handoff", out)
+            get_traces().add_span(goal.id, trace_id, "agent", "handoff", out)
             return {"state": "CAPTURE_RESULT", "action": at, "result": out}
 
         if at == "READ_CONTEXT":
@@ -268,13 +305,17 @@ class AgentRuntime:
                 task.lease_owner = run.id
                 task.lease_expires_at = utcnow()
 
+        if action.task_id and (action.approval_source or "builtin") != "chat":
+            linked = await self.session.get(TaskRow, action.task_id)
+            if linked and linked.idempotency_key == "approval:chat":
+                action.approval_source = "chat"
         result = await self.gateway.execute(
             goal.id,
             action,
             run_id=run.id,
             authorization_scope=list(goal.authorization_scope or []),
         )
-        traces.add_span(goal.id, trace_id, "tool", str(action.tool_name or at), result)
+        get_traces().add_span(goal.id, trace_id, "tool", str(action.tool_name or at), result)
 
         if result.get("needs_approval"):
             goal.status = GoalStatus.WAITING_APPROVAL.value
@@ -400,6 +441,8 @@ class AgentRuntime:
     def _goal_dict(goal: GoalRow) -> dict[str, Any]:
         return {
             "id": goal.id,
+            "kind": getattr(goal, "kind", None),
+            "life_config": getattr(goal, "life_config", None) or {},
             "title": goal.title,
             "description": goal.description,
             "status": goal.status,

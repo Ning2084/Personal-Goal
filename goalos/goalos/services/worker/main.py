@@ -42,10 +42,115 @@ async def reclaim_expired_leases(session) -> int:
     return len(rows)
 
 
+async def tick_due_life_produces(session) -> int:
+    """ACTIVE 任务按 cadence 到期自动出刊；积压多期则按各时间窗补发；同区间不重复。"""
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from goalos.services.cadence import (
+        clear_stale_produce_job,
+        due_period_windows,
+        is_period_due,
+        is_produce_job_running,
+        resolve_cadence,
+    )
+    from goalos.services.life_results import produce_due_catchup
+
+    goals = (
+        await session.execute(select(GoalRow).where(GoalRow.status == GoalStatus.ACTIVE.value))
+    ).scalars().all()
+    n = 0
+    for goal in goals:
+        cfg = dict(goal.life_config or {})
+        cfg, cleared = clear_stale_produce_job(cfg)
+        if cleared:
+            goal.life_config = cfg
+            flag_modified(goal, "life_config")
+            await session.commit()
+        if not is_period_due(goal):
+            continue
+        if is_produce_job_running(cfg):
+            continue
+        due_n = len(due_period_windows(goal))
+        cfg["produce_job"] = {
+            "status": "running",
+            "source": "schedule",
+            "started_at": utcnow().isoformat(),
+            "trigger": "worker_cadence",
+            "cadence": resolve_cadence(goal),
+            "due_windows": due_n,
+        }
+        goal.life_config = cfg
+        flag_modified(goal, "life_config")
+        await session.commit()
+        try:
+            rows = await produce_due_catchup(session, goal, goal.user_id)
+            goal = (await session.execute(select(GoalRow).where(GoalRow.id == goal.id))).scalar_one()
+            cfg = dict(goal.life_config or {})
+            cfg["produce_job"] = {
+                "status": "done",
+                "source": "schedule",
+                "finished_at": utcnow().isoformat(),
+                "trigger": "worker_cadence",
+                "produced": len(rows),
+            }
+            goal.life_config = cfg
+            flag_modified(goal, "life_config")
+            await session.commit()
+            n += len(rows)
+            log.info(
+                "cadence catchup ok goal=%s cadence=%s produced=%s",
+                goal.id,
+                resolve_cadence(goal),
+                len(rows),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.exception("cadence produce failed goal=%s: %s", goal.id, exc)
+            goal = (await session.execute(select(GoalRow).where(GoalRow.id == goal.id))).scalar_one_or_none()
+            if goal:
+                cfg = dict(goal.life_config or {})
+                cfg["produce_job"] = {
+                    "status": "failed",
+                    "source": "schedule",
+                    "finished_at": utcnow().isoformat(),
+                    "error": str(exc)[:500],
+                    "trigger": "worker_cadence",
+                }
+                goal.life_config = cfg
+                flag_modified(goal, "life_config")
+                await session.commit()
+    return n
+
+
 async def poll_once() -> None:
     redis_queue.heartbeat(WORKER_ID)
     async with SessionLocal() as session:
         await reclaim_expired_leases(session)
+        try:
+            await tick_due_life_produces(session)
+        except Exception:  # noqa: BLE001
+            log.exception("tick_due_life_produces failed")
+        try:
+            from goalos.services.occasion import tick_lunch_reminders, tick_trip_reminders
+
+            await tick_trip_reminders(session)
+            await tick_lunch_reminders(session)
+        except Exception:  # noqa: BLE001
+            log.exception("reminders failed")
+        try:
+            from goalos.services.learn_tick import tick_learn_daily
+
+            await tick_learn_daily(session)
+        except Exception:  # noqa: BLE001
+            log.exception("tick_learn_daily failed")
+        try:
+            from goalos.services.daily_digest import tick_daily_digests
+
+            await tick_daily_digests(session)
+        except Exception:  # noqa: BLE001
+            log.exception("tick_daily_digests failed")
+        # 验收：有 Temporal 时由 Temporal Worker 执行 Goal，本进程只做租约回收 + 周期出刊
+        if settings.temporal_enabled:
+            return
         goals = (
             await session.execute(
                 select(GoalRow).where(
@@ -75,13 +180,42 @@ async def poll_once() -> None:
 
 
 async def main_loop(interval: float = 5.0) -> None:
+    from goalos.boot.stack_check import StackCheckError, check_stack
+
+    try:
+        await check_stack()
+    except StackCheckError as exc:
+        raise RuntimeError(f"Worker 验收栈未就绪: {exc}") from exc
+
     await init_db()
+    # 重启后清掉卡在 running 的出刊状态（进程内任务已丢失）
+    try:
+        from sqlalchemy.orm.attributes import flag_modified
+
+        from goalos.services.cadence import mark_produce_job_interrupted
+
+        async with SessionLocal() as session:
+            goals = (await session.execute(select(GoalRow))).scalars().all()
+            n_clear = 0
+            for g in goals:
+                cfg, hit = mark_produce_job_interrupted(dict(g.life_config or {}))
+                if hit:
+                    g.life_config = cfg
+                    flag_modified(g, "life_config")
+                    n_clear += 1
+            if n_clear:
+                await session.commit()
+                log.info("cleared interrupted produce_job on %s goals", n_clear)
+    except Exception:  # noqa: BLE001
+        log.exception("clear interrupted produce_job failed")
+
     log.info(
-        "GoalOS worker started id=%s interval=%ss redis=%s temporal=%s",
+        "GoalOS worker started id=%s interval=%ss redis=%s temporal=%s require_stack=%s",
         WORKER_ID,
         interval,
         settings.redis_enabled,
         settings.temporal_enabled,
+        settings.require_stack,
     )
     while True:
         await poll_once()
@@ -89,7 +223,9 @@ async def main_loop(interval: float = 5.0) -> None:
 
 
 def run() -> None:
-    asyncio.run(main_loop())
+    from goalos.util.asyncio_windows import run_async
+
+    run_async(main_loop())
 
 
 if __name__ == "__main__":

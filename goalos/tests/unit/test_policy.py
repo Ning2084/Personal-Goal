@@ -11,6 +11,22 @@ def test_low_risk_allowed():
     assert result.decision == PolicyDecision.ALLOW
 
 
+def test_life_builtin_skips_approval_chat_still_asks():
+    engine = PolicyEngine(default_registry())
+    action = AgentAction(
+        action_type="EXECUTE_SANDBOX",
+        reason="生成方案",
+        tool_name="sandbox.exec",
+        risk_level=RiskLevel.HIGH,
+        requires_approval=True,
+    )
+    for kind in ("news_brief", "media_reco", "novel_reco", "trip_plan", "dining_reco"):
+        builtin = engine.evaluate(action, ["read"], goal_kind=kind, approval_source="builtin")
+        assert builtin.decision == PolicyDecision.ALLOW
+        chat = engine.evaluate(action, ["read"], goal_kind=kind, approval_source="chat")
+        assert chat.decision == PolicyDecision.ASK
+
+
 def test_sandbox_requires_approval():
     engine = PolicyEngine(default_registry())
     action = AgentAction(

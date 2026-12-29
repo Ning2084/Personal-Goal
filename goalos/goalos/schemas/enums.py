@@ -3,6 +3,24 @@ from __future__ import annotations
 from enum import Enum
 
 
+class GoalKind(str, Enum):
+    """当前默认唯一支持的五类 Life Goal；其他类型默认不支持。"""
+
+    NEWS_BRIEF = "news_brief"
+    MEDIA_RECO = "media_reco"
+    NOVEL_RECO = "novel_reco"
+    TRIP_PLAN = "trip_plan"
+    DINING_RECO = "dining_reco"
+    LEARN_TECH = "learn_tech"
+
+
+class ToneStyle(str, Enum):
+    """任务专属表达偏向：写入该 Goal 的 Memory / 合成提示。"""
+
+    RIGOROUS = "rigorous"  # 新闻等：严谨客观
+    HUMANIZED = "humanized"  # 旅游/推荐等：人性化体验表达
+
+
 class GoalStatus(str, Enum):
     DRAFT = "DRAFT"
     ACTIVE = "ACTIVE"

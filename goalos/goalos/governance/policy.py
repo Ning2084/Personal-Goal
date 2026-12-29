@@ -7,10 +7,21 @@ from goalos.schemas.models import AgentAction, PolicyResult
 
 
 class PolicyEngine:
-    """Tool governance: Casbin gate + risk allow / deny / ask (Harness §11 / §23)."""
+    """验收：Casbin 为主决策；Python 仅做工具解析与 Schema 存在性检查。"""
 
-    CRITICAL_ALWAYS_ASK = {"network.request", "sandbox.exec"}
-    DENY_UNLESS_AUTHORIZED = {"network.request"}
+    INTERNAL_ACTIONS = {
+        "READ_CONTEXT",
+        "READ_WORKSPACE",
+        "DELEGATE_AGENT",
+        "CREATE_TASK",
+        "UPDATE_TASK",
+        "REQUEST_USER_INPUT",
+        "REQUEST_APPROVAL",
+        "RUN_VERIFIER",
+        "REPLAN",
+        "PAUSE_GOAL",
+        "COMPLETE_GOAL",
+    }
 
     def __init__(self, registry: ToolRegistry):
         self.registry = registry
@@ -18,8 +29,6 @@ class PolicyEngine:
     def _resolve_tool(self, action: AgentAction) -> str | None:
         tool_name = action.tool_name or action.action_type
         if isinstance(tool_name, str) and tool_name.startswith("EXECUTE_"):
-            tool_name = "sandbox.exec"
-        if action.action_type in ("EXECUTE_SANDBOX", "EXECUTE_SANDBOX".lower()):
             tool_name = "sandbox.exec"
         if str(action.action_type) == "EXECUTE_SANDBOX":
             tool_name = "sandbox.exec"
@@ -31,79 +40,92 @@ class PolicyEngine:
             tool_name = "search.web"
         return str(tool_name) if tool_name else None
 
+    # 五类生活任务的内置启动/生成：相关工具直接执行，不进收件箱审批。
+    # 会话里发起的工具调用（approval_source=chat）仍走人工确认。
+    LIFE_KINDS = {"news_brief", "media_reco", "novel_reco", "trip_plan", "dining_reco", "learn_tech"}
+    AUTO_ALLOW_TOOLS = {
+        "sandbox.exec",
+        "search.web",
+        "workspace.read",
+        "workspace.write",
+        "workspace.list",
+        "artifact.create",
+        "memory.read",
+        "memory.write",
+        "task.update",
+    }
+    AUTO_ALLOW_PREFIXES = ("mcp.", "trip.", "dining.", "news.", "media.", "novel.")
+
     def evaluate(
         self,
         action: AgentAction,
         authorization_scope: list[str] | None = None,
         agent_subject: str = "goal_manager",
+        *,
+        goal_kind: str | None = None,
+        approval_source: str | None = None,
     ) -> PolicyResult:
         scope = set(authorization_scope or [])
         tool_name = self._resolve_tool(action)
-
-        spec: ToolSpec | None = self.registry.get(str(tool_name)) if tool_name else None
 
         def _risk(value: RiskLevel | str) -> RiskLevel:
             return value if isinstance(value, RiskLevel) else RiskLevel(value)
 
         risk = _risk(action.risk_level)
+        spec: ToolSpec | None = self.registry.get(str(tool_name)) if tool_name else None
         if spec:
             order = list(RiskLevel)
             risk = order[max(order.index(risk), order.index(_risk(spec.risk_level)))]
 
-        # Casbin hard deny/allow when policy matches
-        if tool_name:
-            subject = "agent_critical" if ("critical" in scope or "network" in scope) else agent_subject
-            decision = casbin_gate.enforce(subject, tool_name, "call", risk.value)
-            if decision is False:
-                return PolicyResult(
-                    decision=PolicyDecision.DENY,
-                    risk_level=risk,
-                    reason=f"Casbin denied {tool_name} for {subject}",
-                )
+        # 内部控制动作：允许
+        if tool_name and tool_name in self.INTERNAL_ACTIONS:
+            return PolicyResult(decision=PolicyDecision.ALLOW, risk_level=risk, reason="internal action")
 
-        if action.requires_approval or risk in (RiskLevel.HIGH, RiskLevel.CRITICAL):
-            if tool_name in self.DENY_UNLESS_AUTHORIZED and "network" not in scope and "critical" not in scope:
-                return PolicyResult(
-                    decision=PolicyDecision.DENY,
-                    risk_level=risk,
-                    reason=f"Tool {tool_name} denied: not in authorization scope",
-                )
+        if not tool_name:
+            return PolicyResult(decision=PolicyDecision.DENY, risk_level=RiskLevel.HIGH, reason="missing tool")
+
+        kind = (goal_kind or "").strip()
+        source = (approval_source or "builtin").strip().lower()
+        if (
+            source != "chat"
+            and kind in self.LIFE_KINDS
+            and tool_name
+            and (tool_name in self.AUTO_ALLOW_TOOLS or tool_name.startswith(self.AUTO_ALLOW_PREFIXES))
+        ):
+            return PolicyResult(
+                decision=PolicyDecision.ALLOW,
+                risk_level=risk,
+                reason=f"{kind} builtin auto-allow: {tool_name}",
+            )
+
+        # critical scope 提升主体
+        subject = "agent_critical" if ("critical" in scope or "network" in scope) else agent_subject
+
+        decision = casbin_gate.decision(subject, tool_name, "call")
+        if decision == "deny":
+            return PolicyResult(
+                decision=PolicyDecision.DENY,
+                risk_level=risk,
+                reason=f"Casbin deny: {subject} -> {tool_name}",
+            )
+        if decision == "ask" or action.requires_approval:
             return PolicyResult(
                 decision=PolicyDecision.ASK,
-                risk_level=risk,
-                reason=f"High-risk tool {tool_name} requires human approval",
+                risk_level=risk if risk != RiskLevel.LOW else RiskLevel.HIGH,
+                reason=f"Casbin ask: {subject} -> {tool_name}",
                 requires_approval=True,
             )
 
-        if risk == RiskLevel.MEDIUM and "write_workspace" not in scope and tool_name and "write" in str(tool_name):
-            return PolicyResult(
-                decision=PolicyDecision.ASK,
-                risk_level=risk,
-                reason="Write operations require approval under current scope",
-                requires_approval=True,
-            )
-
-        if spec is None and tool_name and str(tool_name) not in {
-            "READ_CONTEXT",
-            "READ_WORKSPACE",
-            "DELEGATE_AGENT",
-            "CREATE_TASK",
-            "UPDATE_TASK",
-            "REQUEST_USER_INPUT",
-            "REQUEST_APPROVAL",
-            "RUN_VERIFIER",
-            "REPLAN",
-            "PAUSE_GOAL",
-            "COMPLETE_GOAL",
-        }:
+        # allow：未知工具仍拒绝
+        if spec is None and not tool_name.startswith("mcp."):
             return PolicyResult(
                 decision=PolicyDecision.DENY,
                 risk_level=RiskLevel.HIGH,
-                reason=f"Unknown tool: {tool_name}",
+                reason=f"Unknown tool (not in registry): {tool_name}",
             )
 
         return PolicyResult(
             decision=PolicyDecision.ALLOW,
             risk_level=risk,
-            reason="Policy allow (Casbin+risk)",
+            reason=f"Casbin allow: {subject} -> {tool_name}",
         )

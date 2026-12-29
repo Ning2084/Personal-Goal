@@ -23,6 +23,7 @@ build/
 data/*.db
 data/*.db-*
 workspaces/
+logs/
 *.log
 
 # Node / Next.js

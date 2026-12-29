@@ -16,6 +16,10 @@ from goalos.config import settings
 log = logging.getLogger("goalos.sandbox")
 
 
+class SandboxBackendError(RuntimeError):
+    """验收要求 Docker Sandbox，禁止降级。"""
+
+
 @dataclass
 class SandboxResult:
     sandbox_id: str
@@ -42,14 +46,21 @@ class SandboxSession:
 
 
 class SandboxManager:
-    """Docker-first isolated execution (Harness §12 / §23). Falls back to subprocess only if Docker missing."""
+    """验收默认：仅 Docker。仅 GOALOS_REQUIRE_STACK=false 时允许测试用 subprocess。"""
 
     def __init__(self, backend: str | None = None):
         preferred = backend or settings.sandbox_backend
-        if preferred == "docker" and not shutil.which("docker"):
-            log.warning("Docker binary missing — using subprocess for this process")
-            preferred = "subprocess"
-        self.backend = preferred
+        if preferred == "docker":
+            if not shutil.which("docker"):
+                raise SandboxBackendError("未找到 docker；验收禁止 subprocess 降级")
+            self.backend = "docker"
+        elif preferred == "subprocess" and not settings.require_stack:
+            log.warning("subprocess sandbox 仅允许 REQUIRE_STACK=false（测试豁免）")
+            self.backend = "subprocess"
+        else:
+            raise SandboxBackendError(
+                f"验收 Sandbox 必须为 docker，当前={preferred}；禁止日常 subprocess"
+            )
         self.sessions: dict[str, SandboxSession] = {}
 
     def create(self, mount_path: Path | None = None) -> SandboxSession:
@@ -79,22 +90,41 @@ class SandboxManager:
         snap_dir = session.workdir / ".snapshots"
         snap_dir.mkdir(exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
-        snap_path = snap_dir / f"{stamp}.txt"
-        files = sorted(
-            p.relative_to(session.workdir).as_posix() for p in session.workdir.rglob("*") if p.is_file()
+        snap_path = snap_dir / f"{stamp}"
+        # 目录级快照：复制工作区（排除 .snapshots 自身）
+        archive = snap_dir / f"{stamp}.tgz"
+        subprocess.run(
+            ["tar", "-czf", str(archive), "-C", str(session.workdir), "."],
+            check=False,
+            capture_output=True,
         )
-        snap_path.write_text("\n".join(files), encoding="utf-8")
-        session.snapshots.append(str(snap_path))
-        return str(snap_path)
+        if not archive.exists():
+            # Windows 无 tar 时退化为文件清单 + 关键文件拷贝
+            files = sorted(
+                p.relative_to(session.workdir).as_posix()
+                for p in session.workdir.rglob("*")
+                if p.is_file() and ".snapshots" not in p.parts
+            )
+            manifest = snap_dir / f"{stamp}.txt"
+            manifest.write_text("\n".join(files), encoding="utf-8")
+            session.snapshots.append(str(manifest))
+            return str(manifest)
+        session.snapshots.append(str(archive))
+        return str(archive)
 
     def restore(self, sandbox_id: str, snapshot_path: str) -> bool:
-        """Restore is metadata-level for file list snapshots; Docker volumes remount workdir."""
         session = self.sessions.get(sandbox_id)
         if not session:
             return False
         path = Path(snapshot_path)
         if not path.exists():
             return False
+        if path.suffix == ".tgz":
+            subprocess.run(
+                ["tar", "-xzf", str(path), "-C", str(session.workdir)],
+                check=False,
+                capture_output=True,
+            )
         session.snapshots.append(str(path))
         return True
 
@@ -109,7 +139,6 @@ class SandboxManager:
         if not session:
             session = self.create()
             sandbox_id = session.id
-            self.sessions[sandbox_id] = session
 
         if network_enabled is not None:
             session.network_enabled = network_enabled
@@ -117,10 +146,8 @@ class SandboxManager:
         started = datetime.now(timezone.utc)
         if self.backend == "docker":
             result = await self._exec_docker(session, command, timeout_seconds)
-            backend = "docker"
         else:
             result = await self._exec_subprocess(session, command, timeout_seconds)
-            backend = "subprocess"
         duration = int((datetime.now(timezone.utc) - started).total_seconds() * 1000)
         snap = self.snapshot(sandbox_id)
         return SandboxResult(
@@ -132,7 +159,7 @@ class SandboxManager:
             duration_ms=duration,
             snapshot_path=snap,
             resource_usage={"memory_mb_limit": session.memory_mb, "cpu_limit": session.cpu_limit},
-            backend=backend,
+            backend=self.backend,
             network_mode="bridge" if session.network_enabled else "none",
         )
 
@@ -147,11 +174,7 @@ class SandboxManager:
                     text=True,
                     timeout=timeout_seconds,
                 )
-                return {
-                    "exit_code": proc.returncode,
-                    "stdout": proc.stdout or "",
-                    "stderr": proc.stderr or "",
-                }
+                return {"exit_code": proc.returncode, "stdout": proc.stdout or "", "stderr": proc.stderr or ""}
             except subprocess.TimeoutExpired as exc:
                 return {
                     "exit_code": 124,
@@ -163,33 +186,6 @@ class SandboxManager:
 
     async def _exec_docker(self, session: SandboxSession, command: str, timeout_seconds: int) -> dict[str, Any]:
         network = "bridge" if session.network_enabled else "none"
-        # Prefer non-root, read-only rootfs + writable workspace mount
-        docker_cmd = [
-            "docker",
-            "run",
-            "--rm",
-            "--user",
-            "1000:1000",
-            "--read-only",
-            "--tmpfs",
-            "/tmp:rw,noexec,nosuid,size=64m",
-            f"--network={network}",
-            f"--memory={session.memory_mb}m",
-            f"--cpus={session.cpu_limit}",
-            "--pids-limit",
-            "128",
-            "-v",
-            f"{session.workdir.resolve()}:/workspace:rw",
-            "-w",
-            "/workspace",
-            settings.docker_image,
-            "python",
-            "-c",
-            # Use python -c wrapper so slim image without bash still works for simple cmds;
-            # shell commands go through sh when available.
-            f"import subprocess,sys; r=subprocess.run({command!r},shell=True); sys.exit(r.returncode)",
-        ]
-        # Better: run via sh -lc when image has it
         docker_cmd = [
             "docker",
             "run",

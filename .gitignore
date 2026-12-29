@@ -16,10 +16,13 @@
 # Node
 **/node_modules/
 **/.next/
+**/*.tsbuildinfo
+**/.tmp-*.png
 
-# IDE / OS
+# IDE / OS / local agent tooling
 .idea/
 .vscode/
+.cursor/
 .DS_Store
 Thumbs.db
 *.log
