@@ -40,6 +40,8 @@ async def tick_learn_daily(session: AsyncSession, *, now: datetime | None = None
     ).scalars().all()
     sent = 0
     for goal in goals:
+        if goal.clarifying_questions:
+            continue
         cfg = dict(goal.life_config or {})
         study = roll_open_week(await ensure_study(goal, get_deepseek_client()), today)
         cfg["study"] = study
