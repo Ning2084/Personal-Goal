@@ -9,8 +9,22 @@ export const KIND_LABEL: Record<string, string> = {
   trip_plan: "旅游规划",
   dining_reco: "饭馆推荐",
   learn_tech: "建立一个长期目标",
-  daily_digest: "每日总结",
+  daily_digest: "每日小结",
 };
+
+/** 收件箱只分三类：长期目标、各任务产出的计划、每日小结。 */
+export function inboxCategoryId(kind: string | null | undefined): "goal" | "plan" | "digest" {
+  if (kind === "daily_digest") return "digest";
+  if (kind === "learn_tech") return "goal";
+  return "plan";
+}
+
+export function inboxCategoryLabel(kind: string | null | undefined): string {
+  const id = inboxCategoryId(kind);
+  if (id === "goal") return "目标";
+  if (id === "digest") return "每日小结";
+  return "计划";
+}
 
 export function longGoalTitle(goal: {
   kind?: string | null;

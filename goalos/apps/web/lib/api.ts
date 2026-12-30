@@ -22,10 +22,12 @@ export type AuthUser = {
   id: string;
   email: string;
   name: string;
+  username?: string;
   daily_summary?: boolean;
   notify_email?: string;
   mail_enabled?: boolean;
   mail_configured?: boolean;
+  approval_mode?: "ask" | "auto" | "full";
 };
 
 export type AuthResponse = {
@@ -197,6 +199,13 @@ export type LifeResult = {
 };
 
 export const INBOX_CHANGED_EVENT = "goalos-inbox-changed";
+export const GOALS_CHANGED_EVENT = "goalos-goals-changed";
+
+export function notifyGoalsChanged() {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(GOALS_CHANGED_EVENT));
+  }
+}
 
 /** 收件箱增删或已读变化后，通知导航未读数立即重查。 */
 export function notifyInboxChanged() {
@@ -231,7 +240,14 @@ export const api = {
     }),
   logout: () => request<{ ok: boolean; message: string }>("/api/auth/logout", { method: "POST" }),
   me: () => request<AuthUser>("/api/auth/me"),
-  updateMe: (body: { daily_summary?: boolean; notify_email?: string; mail_enabled?: boolean }) =>
+  updateMe: (body: {
+    daily_summary?: boolean;
+    notify_email?: string;
+    mail_enabled?: boolean;
+    approval_mode?: "ask" | "auto" | "full";
+    username?: string;
+    email?: string;
+  }) =>
     request<AuthUser>("/api/auth/me", { method: "PATCH", body: JSON.stringify(body) }),
   studyReview: (id: string, passed: boolean, note: string, week?: number) =>
     request<Goal>(`/api/goals/${id}/study-review`, {
@@ -323,11 +339,20 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  createProject: (title: string) =>
+    request<Goal>("/api/projects", {
+      method: "POST",
+      body: JSON.stringify({ title }),
+    }),
+  addProjectSession: (goalId: string) =>
+    request<Goal>(`/api/goals/${goalId}/sessions`, {
+      method: "POST",
+    }),
   listChat: (goalId: string) => request<ChatMessage[]>(`/api/goals/${goalId}/chat`),
-  postChat: (goalId: string, content: string) =>
+  postChat: (goalId: string, content: string, sessionId?: string) =>
     request<ChatMessage>(`/api/goals/${goalId}/chat`, {
       method: "POST",
-      body: JSON.stringify({ content }),
+      body: JSON.stringify({ content, session_id: sessionId || undefined }),
     }),
   clearChat: (goalId: string) =>
     request<{ ok: boolean; deleted: number }>(`/api/goals/${goalId}/chat`, { method: "DELETE" }),
@@ -379,6 +404,7 @@ export const api = {
         duration_ms?: number | null;
         at?: string | null;
       }>;
+      series?: Array<{ name: string; source: string; points: Array<{ t: string; v: number }> }>;
     }>("/api/observe"),
   getTrace: (goalId: string) => request<Record<string, unknown>>(`/api/goals/${goalId}/trace`),
   listTasks: (goalId: string) => request<GoalTask[]>(`/api/goals/${goalId}/tasks`),

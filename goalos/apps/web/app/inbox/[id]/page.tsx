@@ -8,8 +8,9 @@ import { BackLink, tactileClass } from "@/components/BackLink";
 import { kindTone } from "@/lib/kindTone";
 import { Card } from "@/components/ui/card";
 import { ResultBody } from "@/components/ResultBody";
-import { isEarliestPeriodTitle, kindLabel, plainSummary } from "@/lib/formatContent";
+import { inboxCategoryId, inboxCategoryLabel, isEarliestPeriodTitle, plainSummary } from "@/lib/formatContent";
 import { peekInbox, peekResult, putInbox, putResult } from "@/lib/viewCache";
+import { DeleteConfirm } from "@/components/DeleteConfirm";
 
 export default function InboxDetailPage() {
   const params = useParams<{ id: string }>();
@@ -18,6 +19,7 @@ export default function InboxDetailPage() {
   const [siblings, setSiblings] = useState(() => peekInbox() ?? []);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState(false);
 
   useEffect(() => {
     let cancel = false;
@@ -62,7 +64,7 @@ export default function InboxDetailPage() {
   );
 
   async function onDelete() {
-    if (!row || !confirm("删除这条结果？")) return;
+    if (!row) return;
     setBusy(true);
     try {
       await api.deleteInboxResult(row.id);
@@ -76,7 +78,7 @@ export default function InboxDetailPage() {
   if (error) return <Card className="text-amber">{error}</Card>;
   if (!row) return <Card>加载中…</Card>;
 
-  const tone = kindTone(row.kind);
+  const tone = kindTone(inboxCategoryId(row.kind));
   return (
     <div className="w-full">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
@@ -96,8 +98,8 @@ export default function InboxDetailPage() {
             title="删除"
             aria-label="删除这条结果"
             disabled={busy}
-            onClick={() => void onDelete()}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-[#DDD8CC] bg-[#FCFBF8] text-faint shadow-[0_1px_0_rgba(28,25,23,0.06)] transition hover:border-[#E7C8C4] hover:bg-[#F8E8E6] hover:text-danger disabled:opacity-40"
+            onClick={() => setPendingDelete(true)}
+            className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-[#DDD8CC] bg-[#FFFFFF] text-faint shadow-[0_1px_0_rgba(28,25,23,0.06)] transition hover:border-[#E7C8C4] hover:bg-[#F8E8E6] hover:text-danger disabled:opacity-40"
           >
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
               <path d="M3.5 4.5h9M6.2 4.4V3.2h3.6v1.2M4.5 4.5l.5 8.2h6l.5-8.2" strokeLinecap="round" strokeLinejoin="round" />
@@ -106,17 +108,17 @@ export default function InboxDetailPage() {
         </div>
       </div>
 
-      <article className="rounded-xl border border-[#E2DDD2] bg-[#FCFBF8] px-8 py-9 shadow-[0_1px_0_rgba(28,25,23,0.06)] md:px-11 md:py-10">
+      <article className="min-h-[calc(100vh-8rem)] w-full bg-white px-6 py-6 md:px-10 md:py-8">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums text-faint">
           <span className="rounded-md px-2 py-0.5" style={{ background: tone.bg, color: tone.fg }}>
-            {kindLabel(row.kind)}
+            {inboxCategoryLabel(row.kind)}
           </span>
           <span>{new Date(row.created_at).toLocaleString()}</span>
           <span className="rounded-md bg-[#EFEAE2] px-2 py-0.5 text-[#666259]">{row.is_read ? "已读" : "未读"}</span>
         </div>
         <h1 className="mt-3 text-[24px] font-semibold leading-snug tracking-tight text-ink">{row.title}</h1>
         {row.summary && (
-          <div className="mt-5 border-l-[3px] border-moss bg-[#F4F1EA] px-4 py-3 text-[15px] leading-[1.75] text-ink/90">
+          <div className="mt-5 border-l-[3px] border-moss bg-[#F7F7F8] px-4 py-3 text-[15px] leading-[1.75] text-ink/90">
             {plainSummary(row.summary, 240)}
           </div>
         )}
@@ -128,6 +130,15 @@ export default function InboxDetailPage() {
           )}
         </div>
       </article>
+      {pendingDelete && (
+        <DeleteConfirm
+          title="删除这条记录？"
+          body="这将从收件箱删除这条记录。任务、对话不会被删除。"
+          busy={busy}
+          onCancel={() => setPendingDelete(false)}
+          onConfirm={() => void onDelete()}
+        />
+      )}
     </div>
   );
 }

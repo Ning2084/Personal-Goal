@@ -6,13 +6,21 @@ import { api, type Approval, type LifeResult } from "@/lib/api";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { riskLabel } from "@/lib/labels";
-import { kindLabel, plainSummary } from "@/lib/formatContent";
+import { inboxCategoryId, inboxCategoryLabel, kindLabel } from "@/lib/formatContent";
 import { kindTone } from "@/lib/kindTone";
 import { zhText, zhToolName } from "@/lib/zh";
-import { peekInbox, peekResult, putInbox, putResult } from "@/lib/viewCache";
+import { peekInbox, putInbox } from "@/lib/viewCache";
 import { UnreadCount } from "@/components/UnreadCount";
+import { DeleteConfirm } from "@/components/DeleteConfirm";
 
 type ReadFilter = "all" | "unread" | "read";
+type CategoryFilter = "all" | "goal" | "plan" | "digest";
+
+const CATEGORIES: { id: Exclude<CategoryFilter, "all">; label: string }[] = [
+  { id: "goal", label: "目标" },
+  { id: "plan", label: "计划" },
+  { id: "digest", label: "每日小结" },
+];
 
 export default function InboxPage() {
   const [results, setResults] = useState<LifeResult[]>(() => peekInbox() ?? []);
@@ -21,7 +29,8 @@ export default function InboxPage() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [kindFilter, setKindFilter] = useState<string>("all");
+  const [pendingDelete, setPendingDelete] = useState<string[] | null>(null);
+  const [kindFilter, setKindFilter] = useState<CategoryFilter>("all");
   const [readFilter, setReadFilter] = useState<ReadFilter>("all");
 
   const reload = async () => {
@@ -47,16 +56,11 @@ export default function InboxPage() {
     return () => clearInterval(t);
   }, []);
 
-  const kindOptions = useMemo(() => {
-    const set = new Set(results.map((r) => r.kind).filter(Boolean));
-    return Array.from(set);
-  }, [results]);
-
   const unreadCount = useMemo(() => results.filter((r) => !r.is_read).length, [results]);
 
   const filtered = useMemo(() => {
     return results.filter((r) => {
-      if (kindFilter !== "all" && r.kind !== kindFilter) return false;
+      if (kindFilter !== "all" && inboxCategoryId(r.kind) !== kindFilter) return false;
       if (readFilter === "unread" && r.is_read) return false;
       if (readFilter === "read" && !r.is_read) return false;
       return true;
@@ -77,25 +81,19 @@ export default function InboxPage() {
     else setSelected(new Set(filtered.map((r) => r.id)));
   }
 
-  async function batchDelete() {
-    if (!selected.size || !confirm(`删除选中的 ${selected.size} 条结果？`)) return;
+  async function confirmDelete() {
+    if (!pendingDelete?.length) return;
     setBusy(true);
     try {
-      await api.batchDeleteInboxResults([...selected]);
-      setSelected(new Set());
-      await reload();
-    } catch (e) {
-      setError(String((e as Error).message || e));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function deleteOne(id: string) {
-    if (!confirm("删除这条结果？")) return;
-    setBusy(true);
-    try {
-      await api.deleteInboxResult(id);
+      if (pendingDelete.length === 1) await api.deleteInboxResult(pendingDelete[0]);
+      else await api.batchDeleteInboxResults(pendingDelete);
+      const removed = new Set(pendingDelete);
+      setSelected((prev) => {
+        const next = new Set(prev);
+        for (const id of removed) next.delete(id);
+        return next;
+      });
+      setPendingDelete(null);
       await reload();
     } catch (e) {
       setError(String((e as Error).message || e));
@@ -117,19 +115,18 @@ export default function InboxPage() {
             <h1 className="page-title">收件箱</h1>
             {loaded ? <UnreadCount count={unreadCount} size="title" /> : null}
           </div>
-          <p className="page-lead">全部任务的周期结果。有新内容时会自动刷新。</p>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 items-center gap-x-3 gap-y-2 rounded-xl border border-[#E2DDD2] bg-[#FCFBF8] px-3 py-3 sm:grid-cols-[minmax(0,1fr)_auto]">
+      <div className="grid grid-cols-1 items-center gap-x-3 gap-y-2 rounded-xl border border-[#E6E6E8] bg-[#FFFFFF] px-3 py-3 sm:grid-cols-[minmax(0,1fr)_auto]">
         <div className="flex flex-wrap items-center gap-2">
           <span className="mr-1 w-8 text-xs text-muted">类型</span>
           <button type="button" className={chip(kindFilter === "all")} onClick={() => setKindFilter("all")}>
             全部
           </button>
-          {kindOptions.map((k) => (
-            <button key={k} type="button" className={chip(kindFilter === k)} onClick={() => setKindFilter(k)}>
-              {kindLabel(k)}
+          {CATEGORIES.map((item) => (
+            <button key={item.id} type="button" className={chip(kindFilter === item.id)} onClick={() => setKindFilter(item.id)}>
+              {item.label}
             </button>
           ))}
         </div>
@@ -148,14 +145,14 @@ export default function InboxPage() {
           ))}
         </div>
         <div className="flex gap-2 sm:col-start-2 sm:row-span-2 sm:row-start-1 sm:self-center">
-          <Button size="sm" variant="outline" className="h-8 border-[#DDD8CC] bg-[#FCFBF8] text-[13px]" onClick={toggleAll} disabled={!filtered.length}>
+          <Button size="sm" variant="outline" className="h-8 border-[#DDD8CC] bg-[#FFFFFF] text-[13px]" onClick={toggleAll} disabled={!filtered.length}>
             {selected.size === filtered.length && filtered.length ? "取消全选" : "全选"}
           </Button>
           <Button
             size="sm"
             variant="outline"
             disabled={busy || !selected.size}
-            onClick={() => void batchDelete()}
+            onClick={() => setPendingDelete([...selected])}
             className={`h-8 text-[13px] ${selected.size ? "border-[#E7C8C4] bg-[#F8E8E6] text-danger hover:bg-[#F3D9D6]" : "border-[#DDD8CC] text-faint"}`}
           >
             批量删除
@@ -233,16 +230,14 @@ export default function InboxPage() {
         ) : null}
       </div>
 
-      <div className="space-y-2.5">
+      <div className="space-y-2">
           {filtered.map((r) => {
             const unread = !r.is_read;
-            const taskName = (r.goal_title || "").trim() || kindLabel(r.kind) || "任务";
+            const taskName = (r.goal_title || "").trim() || inboxCategoryLabel(r.kind);
             return (
               <div
                 key={r.id}
-                className={`group grid grid-cols-[auto_minmax(0,1fr)_auto] items-stretch gap-3 rounded-xl border border-[#E2DDD2] bg-[#FCFBF8] px-4 py-2.5 shadow-paper transition hover:bg-white ${
-                  unread ? "border-l-[3px] border-l-[#C25934]" : ""
-                }`}
+                className="group grid w-full grid-cols-[auto_minmax(0,1fr)_auto] items-stretch gap-3 rounded-xl border border-[#E6E6E8] bg-[#FFFFFF] px-4 py-2.5 shadow-paper transition hover:bg-white"
               >
                 <label className="flex items-center self-stretch px-0.5">
                   <input
@@ -254,23 +249,14 @@ export default function InboxPage() {
                 </label>
                 <Link
                   href={`/inbox/${r.id}`}
-                  prefetch
-                  className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 py-1"
-                  onMouseEnter={() => {
-                    if (peekResult(r.id)?.body) return;
-                    void api.getInboxResult(r.id).then(putResult);
-                  }}
-                  onClick={() => {
-                    putResult({ ...r, body: peekResult(r.id)?.body || r.body || "" });
-                    if (unread) void api.markInboxRead(r.id);
-                  }}
+                  className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 py-1 text-left"
                 >
                   <span
                     className="col-start-1 row-span-2 row-start-1 flex max-w-[9rem] items-center self-stretch truncate rounded-md px-2 font-mono text-[11px] leading-tight"
-                    style={{ background: kindTone(r.kind).bg, color: kindTone(r.kind).fg }}
+                    style={{ background: kindTone(inboxCategoryId(r.kind)).bg, color: kindTone(inboxCategoryId(r.kind)).fg }}
                     title={taskName}
                   >
-                    {kindLabel(r.kind)}
+                    {inboxCategoryLabel(r.kind)}
                   </span>
                   <span
                     className={`col-start-2 row-start-1 min-w-0 truncate text-[15px] leading-6 text-ink ${unread ? "font-semibold" : "font-normal"}`}
@@ -280,8 +266,9 @@ export default function InboxPage() {
                   <span className="col-start-3 row-start-1 hidden pl-2 font-mono text-[11px] tabular-nums leading-6 text-faint sm:inline">
                     {new Date(r.created_at).toLocaleString()}
                   </span>
-                  <span className="col-span-2 col-start-2 row-start-2 min-w-0 truncate text-[13px] leading-5 text-[#666259]">
-                    {plainSummary(r.summary) || "点击查看全文"}
+                  <span className="col-start-2 row-start-2 flex items-center gap-2 text-[13px] text-[#666259]">
+                    {unread ? <span className="h-1.5 w-1.5 rounded-full bg-[#1C1C1C]" /> : null}
+                    <span className="truncate">{r.goal_title || inboxCategoryLabel(r.kind)}</span>
                   </span>
                 </Link>
                 <button
@@ -292,7 +279,7 @@ export default function InboxPage() {
                   onClick={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    void deleteOne(r.id);
+                    setPendingDelete([r.id]);
                   }}
                   className="flex items-center self-stretch rounded-md px-1.5 text-faint opacity-70 transition hover:bg-[#F8E8E6] hover:text-danger group-hover:opacity-100 disabled:opacity-40"
                 >
@@ -303,16 +290,25 @@ export default function InboxPage() {
               </div>
             );
           })}
-          {!filtered.length && (
-            <p className="rounded-card border border-dashed border-[#D6D0C4] px-4 py-8 text-sm text-faint">
-              {!loaded
-                ? "正在打开收件箱…"
-                : results.length
-                  ? "当前筛选下没有结果。"
-                  : "收件箱为空。天气和预约提醒会出现在这里。"}
+          {!filtered.length && (!loaded || results.length > 0) && (
+            <p className="px-1 py-8 text-sm text-[#666259]">
+              {!loaded ? "正在打开收件箱…" : "当前筛选下没有结果。"}
             </p>
           )}
       </div>
+      {pendingDelete && (
+        <DeleteConfirm
+          title={pendingDelete.length > 1 ? `删除选中的 ${pendingDelete.length} 条记录？` : "删除这条记录？"}
+          body={
+            pendingDelete.length > 1
+              ? "这将从收件箱删除这些记录。任务、对话不会被删除。"
+              : "这将从收件箱删除这条记录。任务、对话不会被删除。"
+          }
+          busy={busy}
+          onCancel={() => setPendingDelete(null)}
+          onConfirm={() => void confirmDelete()}
+        />
+      )}
     </div>
   );
 }

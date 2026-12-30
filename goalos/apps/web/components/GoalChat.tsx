@@ -1,125 +1,105 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { api, type Approval, type ChatMessage } from "@/lib/api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, type Approval, type ChatMessage, type LifeResult } from "@/lib/api";
+import { chatJob, runChatInBackground, subscribeChatJobs } from "@/lib/backgroundChat";
+import { sessionsOf } from "@/lib/project";
 import { useAuth } from "@/lib/auth";
-import { Button } from "@/components/ui/button";
+import { Composer } from "@/components/Composer";
+import { ResultBody } from "@/components/ResultBody";
 import { kindLabel } from "@/lib/formatContent";
+
+function visibleText(text: string) {
+  return text
+    .split("\n")
+    .filter((line) => !/已处理|执行工具|正在执行/.test(line))
+    .join("\n")
+    .trim();
+}
+
+function fileName(title: string) {
+  const base = title.trim() || "产出";
+  if (/\.[a-z0-9]{1,8}$/i.test(base)) return base;
+  return `${base}.md`;
+}
 
 export function GoalChat({
   goalId,
   goalKind,
+  goalTitle,
+  questions = [],
+  lifeConfig,
+  sessionId,
+  onRefresh,
 }: {
   goalId: string;
   goalKind?: string;
+  goalTitle?: string;
+  questions?: string[];
+  lifeConfig?: Record<string, unknown>;
+  sessionId?: string;
+  onRefresh?: () => void;
 }) {
+  const { user } = useAuth();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [stopped, setStopped] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<Approval[]>([]);
-  const [deciding, setDeciding] = useState<string | null>(null);
-  const bottomRef = useRef<HTMLDivElement>(null);
-  const composerRef = useRef<HTMLTextAreaElement>(null);
-  const { user } = useAuth();
-  const kindZh = kindLabel(goalKind);
-  const cacheKey = user?.id ? `goalos_chat:${user.id}:${goalId}` : null;
-
-  const remember = useCallback(
-    (rows: ChatMessage[]) => {
-      if (!cacheKey || typeof window === "undefined") return;
-      localStorage.setItem(cacheKey, JSON.stringify(rows));
-    },
-    [cacheKey]
-  );
-
-  const refreshPending = useCallback(async () => {
-    const rows = await api.listApprovals();
-    setPending(rows.filter((a) => a.goal_id === goalId && a.arguments?.approval_source === "chat"));
-  }, [goalId]);
+  const [results, setResults] = useState<LifeResult[]>([]);
+  const [open, setOpen] = useState(false);
+  const [wide, setWide] = useState(false);
+  const [reading, setReading] = useState<LifeResult | null>(null);
+  const [qIndex, setQIndex] = useState(0);
 
   const load = useCallback(async () => {
-    try {
-      const rows = await api.listChat(goalId);
-      setMessages(rows);
-      remember(rows);
-      setError(null);
-    } catch (e) {
-      setError(String((e as Error).message || e));
-    } finally {
-      setLoading(false);
-    }
-  }, [goalId, remember]);
+    const [rows, files, approvals] = await Promise.all([
+      api.listChat(goalId),
+      api.listGoalResults(goalId).catch(() => [] as LifeResult[]),
+      api.listApprovals().catch(() => [] as Approval[]),
+    ]);
+    setMessages(rows);
+    setResults(files);
+    setPending(approvals.filter((a) => a.goal_id === goalId && a.status === "PENDING"));
+  }, [goalId]);
 
   useEffect(() => {
-    if (cacheKey) {
-      try {
-        const raw = localStorage.getItem(cacheKey);
-        if (raw) {
-          const cached = JSON.parse(raw) as ChatMessage[];
-          if (Array.isArray(cached) && cached.length) setMessages(cached);
-        }
-      } catch {
-        /* 缓存坏了就等服务器 */
-      }
-    }
-    setLoading(true);
-    void load();
-  }, [load, cacheKey]);
+    void load().catch((e) => setError(String((e as Error).message || e)));
+  }, [load]);
 
+  const mounted = useRef(true);
   useEffect(() => {
-    let stop = false;
-    const pull = () => {
-      refreshPending().catch(() => {
-        if (!stop) setPending([]);
-      });
-    };
-    pull();
-    const t = setInterval(pull, 8000);
+    mounted.current = true;
     return () => {
-      stop = true;
-      clearInterval(t);
+      mounted.current = false;
     };
-  }, [refreshPending]);
+  }, []);
 
   useEffect(() => {
-    const onVis = () => {
-      if (document.visibilityState === "visible") {
-        void load();
-        void refreshPending();
+    const apply = () => {
+      const job = chatJob(goalId, sessionId);
+      if (!job) return;
+      if (job.status === "running") {
+        setBusy(true);
+        return;
       }
+      setBusy(false);
+      if (job.status === "error") setError(job.error || "生成失败");
+      void load();
     };
-    document.addEventListener("visibilitychange", onVis);
-    window.addEventListener("focus", onVis);
-    return () => {
-      document.removeEventListener("visibilitychange", onVis);
-      window.removeEventListener("focus", onVis);
-    };
-  }, [load, refreshPending]);
+    apply();
+    return subscribeChatJobs(apply);
+  }, [goalId, sessionId, load]);
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, pending.length]);
+  const question = questions[qIndex] || null;
+  const approval = pending[0];
 
-  async function decide(approval: Approval, decision: "APPROVED" | "REJECTED") {
-    setDeciding(approval.id);
-    setError(null);
-    try {
-      await api.decideApproval(approval.id, decision);
-      setPending((prev) => prev.filter((a) => a.id !== approval.id));
-      await load();
-    } catch (e) {
-      setError(String((e as Error).message || e));
-    } finally {
-      setDeciding(null);
-    }
-  }
-
-  async function send(raw?: string) {
-    const text = (raw ?? composerRef.current?.value ?? input).trim();
-    if (!text || busy) return;
+  async function send(text: string) {
+    const trimmed = text.trim();
+    if (!trimmed || busy || chatJob(goalId, sessionId)?.status === "running") return;
     setBusy(true);
+    setStopped(false);
     setError(null);
     setInput("");
     setMessages((prev) => [
@@ -128,158 +108,180 @@ export function GoalChat({
         id: `tmp_${Date.now()}`,
         goal_id: goalId,
         role: "user",
-        content: text,
+        content: trimmed,
         created_at: new Date().toISOString(),
+        metadata: sessionId ? { session_id: sessionId } : {},
       },
     ]);
     try {
-      await api.postChat(goalId, text);
-      await Promise.all([load(), refreshPending()]);
+      if (question) {
+        await api.answerGoal(goalId, { answers: { [question]: trimmed } });
+        setQIndex((n) => n + 1);
+      }
+      await runChatInBackground(goalId, trimmed, sessionId);
+      if (!mounted.current) return;
+      await load();
+      onRefresh?.();
     } catch (e) {
       setError(String((e as Error).message || e));
-      await load();
+      await load().catch(() => undefined);
     } finally {
       setBusy(false);
     }
   }
 
-  async function clearHistory() {
-    if (!messages.length || busy) return;
-    if (!confirm("清空本任务的全部历史对话？此操作不可恢复。")) return;
-    setBusy(true);
-    setError(null);
+  async function interrupt() {
+    setStopped(true);
+    setBusy(false);
     try {
-      await api.clearChat(goalId);
-      setMessages([]);
-      if (cacheKey) localStorage.removeItem(cacheKey);
-    } catch (e) {
-      setError(String((e as Error).message || e));
-      await load();
-    } finally {
-      setBusy(false);
+      await api.pauseGoal(goalId);
+    } catch {
+      /* 停下只保证这一轮不再往下展示 */
     }
   }
 
-  function onComposerKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    const composing = e.nativeEvent.isComposing || e.keyCode === 229;
-    if (composing || e.key !== "Enter" || e.repeat) return;
-    if (e.shiftKey) {
-      e.preventDefault();
-      const el = e.currentTarget;
-      const value = el.value;
-      const start = el.selectionStart ?? value.length;
-      const end = el.selectionEnd ?? value.length;
-      const next = `${value.slice(0, start)}\n${value.slice(end)}`;
-      const caret = start + 1;
-      setInput(next);
-      requestAnimationFrame(() => {
-        const node = composerRef.current;
-        if (!node) return;
-        node.focus();
-        node.setSelectionRange(caret, caret);
-      });
-      return;
-    }
-    e.preventDefault();
-    void send(e.currentTarget.value);
+  async function decide(decision: "APPROVED" | "REJECTED") {
+    if (!approval) return;
+    const label = decision === "APPROVED" ? "允许一次" : "拒绝";
+    setMessages((prev) => [
+      ...prev,
+      { id: `tmp_${Date.now()}`, goal_id: goalId, role: "user", content: label, created_at: new Date().toISOString() },
+    ]);
+    await api.decideApproval(approval.id, decision);
+    setPending((prev) => prev.filter((a) => a.id !== approval.id));
+    await load();
   }
 
-  const placeholder =
-    goalKind === "news_brief"
-      ? "例如：下周多关注粮食安全；少写房价相关"
-      : "例如：调整偏好、追问进度，或细化下一步想怎么做";
+  const FIELD: Record<string, string> = {
+    topics: "主题",
+    topic: "主题",
+    cadence: "周期",
+    region: "地域",
+    language: "语言",
+    hours: "每周时间",
+    city: "城市",
+    taste: "口味",
+    genre: "题材",
+  };
+  const rows: { label: string; value: string }[] = [];
+  if (user?.name) rows.push({ label: "名字", value: user.name });
+  if (user?.email) rows.push({ label: "邮箱", value: user.email });
+  const task = goalTitle || kindLabel(goalKind);
+  if (task) rows.push({ label: "任务", value: task });
+  for (const [key, value] of Object.entries(lifeConfig || {})) {
+    const label = FIELD[key];
+    if (!label || (typeof value !== "string" && typeof value !== "number")) continue;
+    const text = String(value).trim();
+    if (!text || text.length > 48) continue;
+    rows.push({ label, value: text });
+  }
+
+  const firstSession = sessionsOf({ life_config: lifeConfig })[0]?.id || "";
+  const shown = messages.filter((m) => {
+    if (!sessionId) return true;
+    const sid = String(m.metadata?.session_id || "");
+    if (!sid) return sessionId === firstSession;
+    return sid === sessionId;
+  });
+  const plan = question ? `先确认：${question}` : "";
 
   return (
-    <div className="flex h-[calc(100vh-210px)] min-h-[540px] flex-col overflow-hidden rounded-xl border border-[#E2DDD2] bg-[#FAF8F3] shadow-[0_1px_0_rgba(28,25,23,0.06)]">
-      <div className="flex items-center justify-between gap-2 border-b border-line bg-[#FCFBF8] px-4 py-2.5">
-        <div>
-          <div className="text-sm font-medium text-ink">与任务对话</div>
-          <div className="text-[11px] text-faint">保存在服务器。退出后再进入，这些记录仍在。</div>
-        </div>
-        <Button
-          size="sm"
-          variant="outline"
-          className="h-8 border-[#DDD8CC] bg-[#FCFBF8] px-3 text-[13px] text-[#3D3A34] shadow-[0_1px_0_rgba(28,25,23,0.06)] hover:border-[#C4BDB0] hover:bg-white"
-          disabled={busy || loading || !messages.length}
-          onClick={() => void clearHistory()}
-        >
-          清空对话
-        </Button>
-      </div>
-      <div className="flex flex-1 flex-col gap-3 overflow-y-auto px-4 py-3 text-sm">
-        {loading && <p className="text-muted">正在加载以往对话…</p>}
-        {!loading && !messages.length && (
-          <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
-            <svg width="28" height="28" viewBox="0 0 28 28" fill="none" className="text-muted" stroke="currentColor" strokeWidth="1.5" aria-hidden>
-              <path d="M6 7.5h16v10H11l-5 3.5V7.5Z" strokeLinejoin="round" />
-            </svg>
-            <p className="mt-3 text-sm text-muted">还没有对话</p>
-            <p className="mt-1 max-w-md text-balance text-center text-[13px] leading-relaxed text-faint">
-              可以说说你更关心什么、想怎么改本期重点，助手会结合{kindZh || "本任务"}一起回复。
-            </p>
-          </div>
-        )}
-        {messages.map((m) => (
-          <div
-            key={m.id}
-            className={`max-w-[90%] rounded-md px-3 py-2 ${
-              m.role === "user" ? "ml-auto bg-moss text-white" : "bg-paper text-ink"
-            }`}
+    <div className="flex h-[calc(100vh-4.5rem)] min-h-[540px] overflow-hidden rounded-2xl border border-[#E6E6E8] bg-white">
+      <div className="flex min-w-0 flex-1 flex-col">
+        <div className="flex items-center justify-end px-3 py-2">
+          <button
+            type="button"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-[#5C5C5C] hover:bg-[#F3F3F4] hover:text-ink"
+            aria-expanded={open}
+            aria-label="侧栏"
+            title="侧栏"
+            onClick={() => setOpen((v) => !v)}
           >
-            <div className="whitespace-pre-wrap leading-relaxed">{m.content}</div>
-            {m.created_at && (
-              <div className={`mt-1 font-mono text-[10px] tabular-nums ${m.role === "user" ? "text-white/70" : "text-faint"}`}>
-                {new Date(m.created_at).toLocaleString()}
-              </div>
-            )}
-          </div>
-        ))}
-        <div ref={bottomRef} />
-      </div>
-      {pending.map((a) => (
-        <div key={a.id} className="mx-3 mb-2 rounded-md border border-[#E7C8C4] bg-[#F8E8E6] px-3 py-3">
-          <div className="text-xs font-medium tracking-wide text-amber">需要你确认</div>
-          <p className="mt-1 text-sm leading-6 text-ink/90">
-            {a.tool_name === "life.produce"
-              ? `按对话写入收件箱，不使用任务里保存的设定。${String(a.arguments?.brief || "")}`
-              : a.action_summary || a.risk_summary || a.reason}
-          </p>
-          <div className="mt-3 flex justify-end gap-2">
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={deciding === a.id}
-              onClick={() => void decide(a, "REJECTED")}
-            >
-              拒绝
-            </Button>
-            <Button size="sm" disabled={deciding === a.id} onClick={() => void decide(a, "APPROVED")}>
-              {deciding === a.id ? "处理中…" : "允许"}
-            </Button>
-          </div>
-        </div>
-      ))}
-      {error && <div className="px-4 text-xs text-amber">{error}</div>}
-      <div className="border-t border-line bg-[#FCFBF8] p-3">
-        <div className="flex items-end gap-2 rounded-md border border-line bg-white px-2 py-1.5 transition focus-within:border-[#1F4E3D] focus-within:ring-2 focus-within:ring-[#1F4E3D]/[0.12]">
-          <textarea
-            ref={composerRef}
-            className="min-h-11 max-h-36 flex-1 resize-none bg-transparent px-1.5 py-2 text-sm text-ink outline-none placeholder:text-faint"
-            placeholder={placeholder}
-            value={input}
-            rows={1}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={onComposerKeyDown}
-            disabled={busy}
-          />
-          <Button type="button" className="mb-0.5 h-9 shrink-0 gap-1 disabled:bg-[#8AA898] disabled:opacity-100" disabled={busy || !input.trim()} onClick={() => void send()}>
-            {busy ? "…" : "发送"}
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
-              <path d="M3 8h10M9.5 4.5 13 8l-3.5 3.5" strokeLinecap="round" strokeLinejoin="round" />
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
+              <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
+              <path d="M10 2.5v11" />
             </svg>
-          </Button>
+          </button>
+        </div>
+        <div className={`flex-1 space-y-4 overflow-y-auto px-4 py-2 ${reading ? "" : "chat-log"}`}>
+          {reading ? (
+            <div>
+              <button type="button" className="mb-3 text-sm text-ink" onClick={() => setReading(null)}>
+                返回对话
+              </button>
+              <h2 className="mb-3 text-lg font-semibold text-ink">{fileName(reading.title)}</h2>
+              <ResultBody body={reading.body || reading.summary} wide />
+            </div>
+          ) : (
+            shown.map((m) => {
+              const text = m.role === "user" ? m.content : visibleText(m.content);
+              if (!text) return null;
+              return (
+                <div key={m.id} className={m.role === "user" ? "flex justify-end" : ""}>
+                  <div className={`max-w-[85%] text-sm leading-relaxed ${m.role === "user" ? "rounded-2xl bg-[#F3F3F4] px-4 py-2 text-ink" : "text-ink"}`}>
+                    {text}
+                  </div>
+                </div>
+              );
+            })
+          )}
+          {busy && !reading && (
+            <div className="text-sm text-[#5C5C5C]">
+              {plan ? <p>{plan}</p> : null}
+              <div className={plan ? "mt-2 flex items-center gap-3" : "flex items-center gap-3"}>
+                <span className="inline-flex items-center gap-1">
+                  思考
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-ink" />
+                </span>
+                <button type="button" className="text-[#D4552B]" onClick={() => void interrupt()}>
+                  停下
+                </button>
+              </div>
+            </div>
+          )}
+          {stopped && <p className="text-sm text-[#5C5C5C]">已停下</p>}
+        </div>
+        {error && <p className="px-4 pb-1 text-xs text-amber">{error}</p>}
+        <div className="p-3">
+          <Composer value={input} onChange={setInput} onSubmit={(text) => void send(text)} disabled={busy} placeholder="输入消息，回车发送" />
         </div>
       </div>
+      {open && (
+        <aside className={`flex shrink-0 flex-col border-l border-[#E6E6E8] bg-[#FAFAFA] ${wide ? "w-[28rem]" : "w-72"}`}>
+          <div className="flex items-center justify-end border-b border-[#E6E6E8] px-3 py-2">
+            <button type="button" className="text-xs text-[#5C5C5C]" onClick={() => setWide((v) => !v)}>
+              {wide ? "缩小" : "扩大"}
+            </button>
+          </div>
+          <div className="border-b border-[#E6E6E8] p-4">
+            <div className="text-sm font-medium text-ink">用户画像</div>
+            <dl className="mt-3">
+              {rows.map((row) => (
+                <div key={`${row.label}-${row.value}`} className="flex gap-3 py-1 text-sm">
+                  <dt className="w-16 shrink-0 text-[#6E6E6E]">{row.label}</dt>
+                  <dd className="min-w-0 break-all text-ink">{row.value}</dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+          <div className="flex-1 overflow-y-auto p-3">
+            <div className="px-1 pb-2 text-sm font-medium text-ink">产出</div>
+            {results.map((file) => (
+              <button
+                key={file.id}
+                type="button"
+                className="block w-full truncate rounded-lg px-2 py-2 text-left text-sm text-ink hover:bg-white"
+                onClick={() => {
+                  setReading(file);
+                  if (!file.is_read) void api.markInboxRead(file.id);
+                }}
+              >
+                {fileName(file.title)}
+              </button>
+            ))}
+          </div>
+        </aside>
+      )}
     </div>
   );
 }

@@ -40,6 +40,31 @@ def test_sandbox_requires_approval():
     assert result.decision == PolicyDecision.ASK
 
 
+def test_ask_mode_stops_builtin_internet_and_commands():
+    engine = PolicyEngine(default_registry())
+    action = AgentAction(
+        action_type="SEARCH",
+        reason="q",
+        tool_name="search.web",
+        risk_level=RiskLevel.LOW,
+    )
+    result = engine.evaluate(action, ["read"], goal_kind="news_brief", approval_source="builtin", approval_mode="ask")
+    assert result.decision == PolicyDecision.ASK
+
+
+def test_full_mode_allows_guarded_command():
+    engine = PolicyEngine(default_registry())
+    action = AgentAction(
+        action_type="EXECUTE_SANDBOX",
+        reason="run",
+        tool_name="sandbox.exec",
+        risk_level=RiskLevel.HIGH,
+        requires_approval=True,
+    )
+    result = engine.evaluate(action, ["read"], approval_mode="full")
+    assert result.decision == PolicyDecision.ALLOW
+
+
 def test_network_denied_without_scope():
     engine = PolicyEngine(default_registry())
     action = AgentAction(
