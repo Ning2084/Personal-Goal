@@ -26,7 +26,9 @@ export function chatJob(goalId: string, sessionId?: string) {
 
 export function subscribeChatJobs(listener: Listener) {
   listeners.add(listener);
-  return () => listeners.delete(listener);
+  return () => {
+    listeners.delete(listener);
+  };
 }
 
 /** 请求挂在模块上，离开页面不会中断。完成后仍可从任务会话里读到回复。 */
