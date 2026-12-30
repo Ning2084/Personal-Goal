@@ -73,6 +73,10 @@ function WeeklyPlan({
           </div>
           {weeks.map((week) => {
             const requirement = (week.requirements || []).find((item) => item.trim()) || week.acceptance || week.title || "";
+            const steps = requirement
+              .split(/[；;]/)
+              .map((item) => item.trim())
+              .filter(Boolean);
             const label = weekStateLabel(week);
             const canReview = week.index === current && week.status !== "passed";
             return (
@@ -87,7 +91,13 @@ function WeeklyPlan({
                   <div className="mt-0.5 font-mono text-[11px] tabular-nums text-faint">
                     {week.started_on || "—"} 至 {week.due_on || "—"}
                   </div>
-                  <p className="mt-2 text-sm leading-relaxed text-ink/85">{requirement}</p>
+                  <div className="mt-2 space-y-1.5">
+                    {(steps.length ? steps : [requirement]).map((step, index) => (
+                      <p key={`${week.index}-${index}`} className="text-sm leading-relaxed text-ink/85">
+                        {step}
+                      </p>
+                    ))}
+                  </div>
                 </div>
                 <div className="flex flex-col items-start justify-center gap-2 border-t border-[#E6E6E8] px-3 py-3 md:border-l md:border-t-0">
                   <div className="text-xs font-medium text-ink md:hidden">完成核对</div>
@@ -157,6 +167,11 @@ export default function GoalDetailPage() {
   const pauseDisabled = busy || !isActive || waitingApproval;
   const kindZh = kindLabel(goal.kind);
   const displayTitle = longGoalTitle(goal);
+  const studyWeeks = ((goal.life_config?.study || {}) as { weeks?: unknown[] }).weeks;
+  const studyJob = (goal.life_config?.study_job || {}) as { status?: string };
+  const checklistReady = Array.isArray(studyWeeks) && studyWeeks.length > 0;
+  const checklistLocked = goal.kind === "learn_tech" && !checklistReady;
+  const checklistLabel = studyJob.status === "failed" ? "清单生成失败" : "清单生成中";
   const occasion = goal.kind === "trip_plan" || goal.kind === "dining_reco";
   const plan = (goal.life_config?.plan || {}) as { body?: string; unread?: boolean };
   const hasPlan = Boolean((plan.body || "").trim());
@@ -223,14 +238,61 @@ export default function GoalDetailPage() {
   const sessionId = sessions.some((item) => item.id === requested) ? requested || undefined : sessions[0]?.id;
 
   return (
-    <GoalChat
-      goalId={goal.id}
-      goalKind={goal.kind}
-      goalTitle={displayTitle}
-      questions={questions}
-      lifeConfig={goal.life_config}
-      sessionId={sessionId}
-      onRefresh={() => void reload()}
-    />
+    <div className="flex w-full flex-col gap-3">
+      {goal.kind === "learn_tech" ? (
+        <div className="flex justify-end">
+          <button
+            type="button"
+            disabled={checklistLocked}
+            title={checklistLocked ? (studyJob.status === "failed" ? "清单没有生成出来" : "任务清单生成中") : undefined}
+            className={
+              checklistLocked
+                ? "inline-flex h-8 cursor-default items-center rounded-md border border-[#E6E6E8] bg-[#F7F7F8] px-3 text-[13px] font-medium text-faint"
+                : tactileClass
+            }
+            onClick={() => {
+              if (!checklistLocked) setShowWeeks((v) => !v);
+            }}
+          >
+            {checklistLocked ? checklistLabel : showWeeks ? "收起任务清单" : "任务清单"}
+          </button>
+        </div>
+      ) : null}
+      {message ? <p className="text-sm text-ink/80">{message}</p> : null}
+      {goal.kind === "learn_tech" && showWeeks && checklistReady ? (
+        <WeeklyPlan
+          goal={goal}
+          busy={busy}
+          onReview={(week) => {
+            setBusy(true);
+            void api
+              .studyReview(goal.id, true, "", week)
+              .then((g) => {
+                setGoal(g);
+                const study = (g.life_config?.study || {}) as { weeks?: StudyWeek[] };
+                const reviewed = (study.weeks || []).find((item) => item.index === week);
+                const label = reviewed ? weekStateLabel(reviewed) : "完成";
+                setMessage(
+                  label === "提前完成" || label === "超时完成"
+                    ? `已记为${label}，后面各周从今天起重新排开。`
+                    : "本周已核对完成，后面各周从今天起重新排开。"
+                );
+              })
+              .catch((e) => setMessage(String((e as Error).message || e)))
+              .finally(() => setBusy(false));
+          }}
+        />
+      ) : (
+        <GoalChat
+          goalId={goal.id}
+          goalKind={goal.kind}
+          goalTitle={displayTitle}
+          questions={questions}
+          lifeConfig={goal.life_config}
+          sessionId={sessionId}
+          onRefresh={() => void reload()}
+        />
+      )}
+    </div>
   );
 }

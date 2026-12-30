@@ -40,17 +40,19 @@ docker compose --profile observability up -d
 
 ### 2. 后端 API + Worker
 
-```bash
-python -m venv .venv
-.\.venv\Scripts\activate
-pip install -e ".[dev,openai]"
+Windows 一键（Docker + API + 两个 Worker + 前端）见仓库根目录 [`启动.md`](../启动.md)：
 
-# 验收栈强校验通过后才会监听端口
-python -m goalos.services.api.main
+```powershell
+uv sync --extra dev
+powershell -File scripts\start-all.ps1
+```
 
-# 另开终端
-python -m goalos.services.worker.main
-python -m goalos.services.temporal_worker.main
+只启后端：`powershell -File scripts\start-backend.ps1`。分窗口时一律 `uv run`，不要直接 `python`：
+
+```powershell
+uv run python -m goalos.services.api.main
+uv run python -m goalos.services.temporal_worker.main
+uv run python -m goalos.services.worker.main
 ```
 
 ### 3. 前端
@@ -76,6 +78,12 @@ docker compose up --build
 
 演示账号：仅当 `GOALOS_AUTH_REQUIRED=false` 时自动创建 `demo@goalos.local`，密码为 `GOALOS_DEMO_PASSWORD`（默认 `goalos-demo`，至少 8 位）。该项为 `true` 时不创建该用户，请在 `/register` 注册。
 
+## 默认任务
+
+新闻报道、影视推荐、小说推荐、旅游规划、饭馆推荐、建立一个长期目标。产品行为见仓库根目录 [README](../README.md)。
+
+长期目标只填手写目标和周数。创建请求不等待清单；清单由后台任务生成。任务名形如 `4周学Agent开发`，不加括号。清单未生成时，任务页的「任务清单」按钮不可点击。
+
 ## 启动强校验（`GOALOS_REQUIRE_STACK=true`）
 
 启动失败即退出（不降级）若缺少：
@@ -94,8 +102,8 @@ docker compose up --build
 
 ## 测试
 
-```bash
-pytest -q
+```powershell
+uv run pytest -q
 ```
 
 ## 目录

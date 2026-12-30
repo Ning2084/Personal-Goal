@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import logging
@@ -580,6 +579,7 @@ async def life_goal_kinds() -> list[dict[str, Any]]:
 @app.post("/api/life-goals/activate", response_model=GoalOut)
 async def activate_life_goal(
     body: ActivateLifeGoalRequest,
+    background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_session),
     user: UserRow = Depends(require_user),
 ) -> GoalOut:
@@ -592,12 +592,13 @@ async def activate_life_goal(
         description=body.description or profile.sample_description,
     )
     # 复用 create_goal 逻辑
-    return await create_goal(create_body, session, user)
+    return await create_goal(create_body, background_tasks, session, user)
 
 
 @app.post("/api/goals", response_model=GoalOut)
 async def create_goal(
     body: GoalCreate,
+    background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_session),
     user: UserRow = Depends(require_user),
 ) -> GoalOut:
@@ -634,11 +635,20 @@ async def create_goal(
 
     prefs = life_config.get("preferences") if isinstance(life_config.get("preferences"), dict) else {}
     if kind.value == "learn_tech":
-        from goalos.life_goals.learn_pipeline import long_goal_title, prepare_long_goal_prefs
-        from goalos.llm.deepseek import get_deepseek_client
+        from goalos.life_goals.learn_pipeline import long_goal_title, phrase_for_goal
 
-        prefs = await prepare_long_goal_prefs(dict(prefs), get_deepseek_client())
+        prefs = dict(prefs)
+        text = str(prefs.get("goal_text") or prefs.get("tech_name") or "").strip()
+        theme, phrase = phrase_for_goal(text)
+        prefs["goal_text"] = text
+        prefs["tech_name"] = text
+        prefs["goal_theme"] = theme
+        prefs["title_phrase"] = phrase
         life_config["preferences"] = prefs
+        life_config["study_job"] = {
+            "status": "running",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }
         titled = long_goal_title(prefs, fallback=title)
         if titled:
             title = titled
@@ -682,15 +692,6 @@ async def create_goal(
     goal.life_config = ensure_schedule_anchor(goal)
     flag_modified(goal, "life_config")
 
-    if kind.value == "learn_tech":
-        from goalos.life_goals.learn_pipeline import build_study_plan
-
-        study = build_study_plan(goal)
-        cfg = dict(goal.life_config or {})
-        cfg["study"] = study
-        goal.life_config = cfg
-        flag_modified(goal, "life_config")
-
     # 任务专属 Memory：语气 + 命名空间 + 默认偏好
     mem = MemoryService(session)
     await mem.write(
@@ -726,37 +727,8 @@ async def create_goal(
     await session.commit()
     await session.refresh(goal)
     if kind.value == "learn_tech":
-        task = asyncio.create_task(_fill_learn_plan(goal.id))
-        _BACKGROUND_TASKS.add(task)
-        task.add_done_callback(_BACKGROUND_TASKS.discard)
+        background_tasks.add_task(_learn_checklist_job, goal.id)
     return _goal_out(goal)
-
-
-_BACKGROUND_TASKS: set[asyncio.Task[None]] = set()
-
-
-async def _fill_learn_plan(goal_id: str) -> None:
-    """周计划的模型稿较慢，且 JSON 可能不完整。创建请求先返回，这里再补具体周要求。"""
-    from goalos.db.base import SessionLocal
-    from goalos.life_goals.learn_pipeline import ensure_study
-    from goalos.llm.deepseek import get_deepseek_client
-
-    log = logging.getLogger("goalos.learn")
-    try:
-        async with SessionLocal() as session:
-            goal = await session.get(GoalRow, goal_id)
-            if goal is None:
-                return
-            study = await ensure_study(goal, get_deepseek_client())
-            cfg = dict(goal.life_config or {})
-            cfg["study"] = study
-            goal.life_config = cfg
-            if study.get("title"):
-                goal.title = str(study["title"])
-            flag_modified(goal, "life_config")
-            await session.commit()
-    except Exception as exc:  # noqa: BLE001
-        log.warning("learn plan background skipped goal=%s err=%s", goal_id, exc)
 
 
 def _new_chat_session(title: str) -> dict[str, str]:
@@ -1771,6 +1743,69 @@ async def _produce_chat_inbox_job(goal_id: str, user_id: str, brief: str) -> Non
                     metadata_json={"kind": "inbox_failed"},
                 )
             )
+            await session.commit()
+
+
+async def _learn_checklist_job(goal_id: str) -> None:
+    """创建后在后台生成任务名和每周清单，不占用创建请求。"""
+    import logging
+
+    from goalos.db.base import SessionLocal
+    from goalos.life_goals.learn_pipeline import ensure_study, long_goal_title, prepare_long_goal_prefs
+    from goalos.llm.deepseek import get_deepseek_client
+
+    log = logging.getLogger("goalos.learn")
+    async with SessionLocal() as session:
+        goal = await session.get(GoalRow, goal_id)
+        if not goal:
+            return
+        cfg = dict(goal.life_config or {})
+        try:
+            prefs = cfg.get("preferences") if isinstance(cfg.get("preferences"), dict) else {}
+            prefs = await prepare_long_goal_prefs(dict(prefs), get_deepseek_client())
+            cfg["preferences"] = prefs
+            goal.life_config = cfg
+            goal.title = long_goal_title(prefs, fallback=goal.title)
+            study = None
+            last_exc: Exception | None = None
+            client = get_deepseek_client()
+            for _ in range(2):
+                try:
+                    study = await ensure_study(goal, client)
+                    last_exc = None
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    log.warning("learn checklist attempt failed goal=%s err=%s", goal_id, exc)
+            if study is None:
+                raise last_exc or RuntimeError("任务清单没有生成")
+            cfg = dict(goal.life_config or {})
+            cfg["preferences"] = prefs
+            cfg["study"] = study
+            if study.get("title"):
+                goal.title = str(study["title"])
+            cfg["study_job"] = {
+                "status": "ready",
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+            }
+            goal.life_config = cfg
+            flag_modified(goal, "life_config")
+            goal.updated_at = datetime.now(timezone.utc)
+            await session.commit()
+            log.info("learn checklist ready goal=%s", goal_id)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("learn checklist failed goal=%s err=%s", goal_id, exc)
+            goal = await session.get(GoalRow, goal_id)
+            if not goal:
+                return
+            cfg = dict(goal.life_config or {})
+            cfg["study_job"] = {
+                "status": "failed",
+                "error": str(exc)[:180],
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+            }
+            goal.life_config = cfg
+            flag_modified(goal, "life_config")
             await session.commit()
 
 
