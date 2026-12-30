@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import asyncio
+import json
 import logging
 import re
 from typing import Any
@@ -11,7 +13,7 @@ import uvicorn
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
 from sqlalchemy.orm.attributes import flag_modified
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import load_only
@@ -1041,7 +1043,7 @@ async def post_goal_chat(
     from goalos.services.goal_chat import chat as goal_chat
 
     try:
-        asst = await goal_chat(session, goal, body.content, body.session_id)
+        asst = await goal_chat(session, goal, body.content, body.session_id, confirm=body.confirm)
     except DeepSeekNotConfiguredError as exc:
         raise HTTPException(503, str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
@@ -1053,6 +1055,66 @@ async def post_goal_chat(
         content=asst.content,
         created_at=asst.created_at,
         metadata=asst.metadata_json or {},
+    )
+
+
+def _message_out(asst: Any) -> dict[str, Any]:
+    created = getattr(asst, "created_at", None)
+    return {
+        "id": asst.id,
+        "goal_id": asst.goal_id,
+        "role": asst.role,
+        "content": asst.content,
+        "created_at": created.isoformat() if hasattr(created, "isoformat") else created,
+        "metadata": asst.metadata_json or {},
+    }
+
+
+@app.post("/api/goals/{goal_id}/chat/stream")
+async def post_goal_chat_stream(
+    goal_id: str,
+    body: ChatMessageCreate,
+    session: AsyncSession = Depends(get_session),
+    user: UserRow = Depends(require_user),
+) -> StreamingResponse:
+    """边生成边把片段推给页面，不等整段写完再一次性返回。"""
+    goal = await _owned_goal(goal_id, session, user)
+    from goalos.llm.deepseek import DeepSeekNotConfiguredError
+    from goalos.services.goal_chat import chat as goal_chat
+
+    queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+    async def on_delta(text: str) -> None:
+        await queue.put({"type": "delta", "text": text})
+
+    async def run() -> None:
+        try:
+            asst = await goal_chat(session, goal, body.content, body.session_id, on_delta=on_delta, confirm=body.confirm)
+            await queue.put({"type": "done", "message": _message_out(asst)})
+        except DeepSeekNotConfiguredError as exc:
+            await queue.put({"type": "error", "message": str(exc)})
+        except Exception as exc:  # noqa: BLE001
+            await queue.put({"type": "error", "message": f"对话失败（DeepSeek）：{exc}"})
+        finally:
+            await queue.put(None)
+
+    task = asyncio.create_task(run())
+
+    async def gen():
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+        finally:
+            if not task.done():
+                await task
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
     )
 
 
@@ -1277,12 +1339,14 @@ async def start_goal(
     await session.refresh(row)
     if row.status == GoalStatus.WAITING_APPROVAL.value:
         raise HTTPException(409, "当前有待审批，请先到收件箱处理后再启动")
-    if row.clarifying_questions and row.status == GoalStatus.WAITING_USER.value:
+    if row.clarifying_questions:
+        row.status = GoalStatus.WAITING_USER.value
+        await session.commit()
         raise HTTPException(
             409,
             detail={
                 "code": "WAITING_USER",
-                "message": "目标仍有待澄清问题，请先回答后再启动",
+                "message": "还有必要信息没确认，任务已暂停，请先选择后再启动",
                 "questions": row.clarifying_questions,
             },
         )
@@ -1364,8 +1428,17 @@ async def resume_goal(
     await session.refresh(row)
     if row.status == GoalStatus.WAITING_APPROVAL.value:
         raise HTTPException(409, "当前有待审批，请先到收件箱处理后再启动")
-    if row.status == GoalStatus.WAITING_USER.value and row.clarifying_questions:
-        row.clarifying_questions = []
+    if row.clarifying_questions:
+        row.status = GoalStatus.WAITING_USER.value
+        await session.commit()
+        raise HTTPException(
+            409,
+            detail={
+                "code": "WAITING_USER",
+                "message": "还有必要信息没确认，任务已暂停，请先选择后再恢复",
+                "questions": row.clarifying_questions,
+            },
+        )
     row.status = GoalStatus.ACTIVE.value
     auto = await _maybe_queue_due_produce(row, user.id, background_tasks)
     plan_auto = await _queue_occasion_plan(row, user.id, background_tasks, force=False)
@@ -1438,6 +1511,16 @@ async def answer_clarifications(
     note = body.get("note")
     answer_text = "；".join(f"{k}: {v}" for k, v in answers.items()) if answers else ""
     extra = "\n".join(x for x in (note, answer_text) if x)
+    cfg = dict(row.life_config or {})
+    prefs = dict(cfg.get("preferences") or {})
+    for key, value in answers.items():
+        found = re.search(r"(\d+)", str(value))
+        if "周" in str(key) and found:
+            prefs["week_count"] = int(found.group(1))
+    if prefs:
+        cfg["preferences"] = prefs
+        row.life_config = cfg
+        flag_modified(row, "life_config")
     if extra:
         row.background = ((row.background or "") + f"\n\nUser answers:\n{extra}").strip()
         # 写入任务专属 Memory，便于长期对话使用

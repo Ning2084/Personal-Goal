@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from goalos.schemas.enums import GoalStatus
@@ -79,6 +80,43 @@ def missing_clarifications(
             continue
         out.append(hint)
     return out
+
+
+def recommend_for(question: str, corpus: str) -> dict[str, Any]:
+    """必要信息至少两条：一条取当前内容里的实际值，没有就给系统默认。"""
+    text = corpus or ""
+    ask = question or ""
+    if "周" in ask:
+        tagged = re.search(r"(\d+)\s*周(?=\s*(?:做出|完成|计划|内|每周))", text)
+        nums: list[int] = []
+        for found in re.finditer(r"(\d+)\s*周", text):
+            prefix = text[max(0, found.start() - 2) : found.start()]
+            if "第" in prefix:
+                continue
+            count = int(found.group(1))
+            if 2 <= count <= 24:
+                nums.append(count)
+        picked = tagged.group(1) if tagged else (str(max(nums)) if nums else "")
+        if picked:
+            return {"title": f"{picked}周", "detail": f"当前内容里写的是 {picked} 周", "value": f"{picked}周", "recommended": True}
+        return {"title": "8周", "detail": "未写明时按 8 周安排", "value": "8周", "recommended": True}
+    if "人数" in ask:
+        found = re.search(r"(\d+)\s*(?:人|位)", text)
+        if found:
+            n = found.group(1)
+            return {"title": f"{n}人", "detail": f"当前内容里写的是 {n} 人", "value": f"{n}人", "recommended": True}
+        return {"title": "2人", "detail": "未写明时按 2 人", "value": "2人", "recommended": True}
+    if "预算" in ask:
+        found = re.search(r"(\d+)\s*(?:元|块)", text)
+        if found:
+            n = found.group(1)
+            return {"title": f"{n}元", "detail": f"当前内容里写的是 {n} 元", "value": f"{n}元", "recommended": True}
+        return {"title": "按现有预算", "detail": "未写明金额时沿用已有说法", "value": "按现有预算", "recommended": True}
+    line = next((part.strip() for part in text.splitlines() if part.strip() and not part.strip().startswith("请填写")), "")
+    if line:
+        short = line[:18]
+        return {"title": short, "detail": "按当前内容里已经写明的说法", "value": line[:80], "recommended": True}
+    return {"title": "沿用当前内容", "detail": "按已经写在对话里的说法", "value": "按当前内容", "recommended": True}
 
 
 def clear_satisfied_questions(goal: Any) -> bool:

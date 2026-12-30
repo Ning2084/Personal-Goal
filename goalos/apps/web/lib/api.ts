@@ -354,6 +354,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ content, session_id: sessionId || undefined }),
     }),
+  chatStream: (goalId: string, content: string, sessionId?: string, confirm?: string) =>
+    fetch(`${API_BASE}/api/goals/${goalId}/chat/stream`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+      },
+      body: JSON.stringify({ content, session_id: sessionId || undefined, confirm: confirm || undefined }),
+      cache: "no-store",
+    }),
   clearChat: (goalId: string) =>
     request<{ ok: boolean; deleted: number }>(`/api/goals/${goalId}/chat`, { method: "DELETE" }),
   refineGoal: (

@@ -110,6 +110,7 @@ class TaskCreate(BaseModel):
 class ChatMessageCreate(BaseModel):
     content: str = Field(min_length=1, max_length=8000)
     session_id: str | None = None
+    confirm: str | None = Field(default=None, max_length=500)
 
 
 class ProjectCreate(BaseModel):

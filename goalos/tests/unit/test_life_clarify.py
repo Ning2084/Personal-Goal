@@ -4,6 +4,7 @@ from goalos.life_goals.clarify import (
     clear_satisfied_questions,
     field_already_answered,
     missing_clarifications,
+    recommend_for,
 )
 from goalos.schemas.enums import GoalStatus
 
@@ -32,6 +33,18 @@ def test_empty_location_still_asks():
         prefs={"party_size": 2, "meal_slot": "午饭"},
     )
     assert missing == ["请填写当前地点或定位"]
+
+
+def test_week_recommendation_uses_the_written_count_not_a_week_index():
+    text = "目标已定：8 周做出一个能跑的智能体。第 1 周：写出第一条消息。"
+    got = recommend_for("请填写周数", text)
+    assert got["value"] == "8周"
+    assert got["recommended"] is True
+
+
+def test_week_recommendation_falls_back_when_nothing_is_written():
+    got = recommend_for("请填写周数", "还没写周期")
+    assert got["value"] == "8周"
 
 
 def test_clear_stuck_waiting_user_when_location_present():

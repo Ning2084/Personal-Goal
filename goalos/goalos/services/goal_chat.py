@@ -12,7 +12,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from goalos.db.models import ApprovalRow, ChatMessageRow, EventRow, GoalRow, LifeResultRow, MemoryRow, TaskRow
 from goalos.life_goals.catalog import get_profile
 from goalos.llm.deepseek import get_deepseek_client, require_deepseek_configured
-from goalos.schemas.enums import ApprovalStatus, GoalKind
+from goalos.schemas.enums import ApprovalStatus, GoalKind, GoalStatus
 
 
 async def list_messages(session: AsyncSession, goal_id: str, limit: int = 200) -> list[ChatMessageRow]:
@@ -320,11 +320,67 @@ def _bind_session(row: ChatMessageRow, session_id: str | None) -> None:
     row.metadata_json = meta
 
 
+async def _stream_completion(client: Any, messages: list[dict[str, str]], *, temperature: float, max_tokens: int):
+    resp = await client.client.chat.completions.create(
+        model=client.model,
+        messages=messages,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        stream=True,
+    )
+    async for chunk in resp:
+        choice = chunk.choices[0] if chunk.choices else None
+        delta = getattr(getattr(choice, "delta", None), "content", None) if choice else None
+        if delta:
+            yield str(delta)
+
+
+async def _hold_for_required(goal: GoalRow) -> None:
+    """必要信息还没确认时停下推进，等用户选完再继续。"""
+    goal.status = GoalStatus.WAITING_USER.value
+    cfg = dict(goal.life_config or {})
+    temporal = dict(cfg.get("temporal") or {})
+    wid = temporal.get("workflow_id")
+    if wid:
+        try:
+            from goalos.services.temporal_client import terminate_goal_workflow
+
+            await terminate_goal_workflow(str(wid), reason="waiting for required fields")
+        except Exception:
+            pass
+        temporal["workflow_id"] = None
+        temporal["stop_reason"] = "waiting for required fields"
+        cfg["temporal"] = temporal
+        goal.life_config = cfg
+        flag_modified(goal, "life_config")
+
+
+_EMPTY_REPLY = "（模型未返回内容）"
+
+
+async def _drop_placeholder_reply(session: AsyncSession, goal_id: str) -> None:
+    """上一次空回复或追问气泡换成同一次生成，不另起一条。"""
+    rows = await list_messages(session, goal_id, limit=8)
+    if not rows:
+        return
+    last = rows[-1]
+    if last.role != "assistant":
+        return
+    kind = str((last.metadata_json or {}).get("kind") or "")
+    text = (last.content or "").strip()
+    if text != _EMPTY_REPLY and kind != "param_interrupt":
+        return
+    await session.delete(last)
+    await session.flush()
+
+
 async def chat(
     session: AsyncSession,
     goal: GoalRow,
     user_text: str,
     session_id: str | None = None,
+    on_delta: Any = None,
+    confirm: str | None = None,
 ) -> ChatMessageRow:
     require_deepseek_configured()
     kind_raw = goal.kind or (goal.life_config or {}).get("kind") or GoalKind.NEWS_BRIEF.value
@@ -338,12 +394,34 @@ async def chat(
         tone = "清晰、有帮助。"
         ns = None
 
-    user_row = ChatMessageRow(goal_id=goal.id, role="user", content=user_text.strip())
-    _bind_session(user_row, session_id)
-    session.add(user_row)
-    await session.flush()
+    confirmed = (confirm or "").strip()
+    if not confirmed:
+        user_row = ChatMessageRow(goal_id=goal.id, role="user", content=user_text.strip())
+        _bind_session(user_row, session_id)
+        session.add(user_row)
+        await session.flush()
 
     history = await list_messages(session, goal.id, limit=40)
+    if confirmed:
+        await _drop_placeholder_reply(session, goal.id)
+        history = await list_messages(session, goal.id, limit=40)
+    elif goal.clarifying_questions:
+        from goalos.life_goals.clarify import recommend_for
+
+        await _hold_for_required(goal)
+        question = str(goal.clarifying_questions[0])
+        option = recommend_for(question, f"{goal.description or ''}\n{user_text}")
+        held = ChatMessageRow(
+            goal_id=goal.id,
+            role="assistant",
+            content=question,
+            metadata_json={"kind": "param_interrupt", "question": question, "options": [option]},
+        )
+        _bind_session(held, session_id)
+        session.add(held)
+        await session.commit()
+        await session.refresh(held)
+        return held
     kind_key_early = str(kind_raw or "").lower()
     if (not is_project) and _is_life_task(kind_key_early) and _should_collect_official(history, user_text):
         official = await _collect_official_produce(session, goal, kind_key_early, history)
@@ -457,6 +535,9 @@ async def chat(
             "对话历史已持久保存在本任务下，关闭电脑后仍可继续。"
         )
 
+    if confirmed:
+        system += f"\n用户已确认必要信息：{confirmed}。这不是新的提问。请直接完成上一条用户请求，把这个信息写进结果。"
+
     if is_project:
         current = session_names.get(session_id or "", "当前会话")
         system += (
@@ -475,14 +556,23 @@ async def chat(
             messages_for_model.append({"role": m.role, "content": text})
 
     client = get_deepseek_client()
-    # 直接走 chat.completions，保留多轮
-    resp = await client.client.chat.completions.create(
-        model=client.model,
-        messages=messages_for_model,
-        temperature=0.35,
-        max_tokens=2048,
-    )
-    reply = (resp.choices[0].message.content or "").strip() or "（模型未返回内容）"
+    parts: list[str] = []
+    async for piece in _stream_completion(client, messages_for_model, temperature=0.35, max_tokens=2048):
+        parts.append(piece)
+        if on_delta is not None:
+            await on_delta(piece)
+    reply = "".join(parts).strip()
+    if not reply:
+        resp = await client.client.chat.completions.create(
+            model=client.model,
+            messages=messages_for_model,
+            temperature=0.35,
+            max_tokens=2048,
+        )
+        reply = (resp.choices[0].message.content or "").strip()
+        if reply and on_delta is not None:
+            await on_delta(reply)
+    reply = reply or _EMPTY_REPLY
     if _is_life_task(kind_key) and (_looks_like_agent_jargon(reply) or _looks_like_inbox_refusal(reply)):
         retry = await client.client.chat.completions.create(
             model=client.model,

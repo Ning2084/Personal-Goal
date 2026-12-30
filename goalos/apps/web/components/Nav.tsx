@@ -218,7 +218,7 @@ export function Nav() {
                           />
                         </form>
                       ) : (
-                        <div className={clsx(itemClass(pathname === `/goals/${g.id}`), "group pr-1")}>
+                        <div className="group flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-sm text-[#5C5C5C] hover:bg-[#E7E7E9] hover:text-ink">
                           <button
                             type="button"
                             className="flex min-w-0 flex-1 items-center gap-2 text-left"
@@ -252,10 +252,10 @@ export function Nav() {
                             key={session.id}
                             type="button"
                             className={clsx(
-                              "block w-full truncate rounded-lg py-1.5 pl-9 pr-2 text-left text-sm",
+                              "flex w-full items-center truncate rounded-lg py-2 pl-9 pr-2.5 text-left text-sm",
                               pathname === `/goals/${g.id}` && activeSession === session.id
-                                ? "bg-white text-ink"
-                                : "text-[#5C5C5C] hover:bg-white/70 hover:text-ink"
+                                ? "bg-[#E7E7E9] text-ink"
+                                : "text-[#5C5C5C] hover:bg-[#E7E7E9] hover:text-ink"
                             )}
                             onClick={() => go(`/goals/${g.id}?session=${session.id}`)}
                           >
