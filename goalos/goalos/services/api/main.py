@@ -647,10 +647,6 @@ async def create_goal(
         prefs["goal_theme"] = theme
         prefs["title_phrase"] = phrase
         life_config["preferences"] = prefs
-        life_config["study_job"] = {
-            "status": "running",
-            "started_at": datetime.now(timezone.utc).isoformat(),
-        }
         titled = long_goal_title(prefs, fallback=title)
         if titled:
             title = titled
@@ -729,7 +725,7 @@ async def create_goal(
     await session.commit()
     await session.refresh(goal)
     if kind.value == "learn_tech":
-        background_tasks.add_task(_learn_checklist_job, goal.id)
+        await _queue_learn_checklist(session, goal, background_tasks)
     return _goal_out(goal)
 
 
@@ -1035,6 +1031,7 @@ async def list_goal_chat(
 async def post_goal_chat(
     goal_id: str,
     body: ChatMessageCreate,
+    background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_session),
     user: UserRow = Depends(require_user),
 ) -> ChatMessageOut:
@@ -1046,6 +1043,7 @@ async def post_goal_chat(
         asst = await goal_chat(
             session, goal, body.content, body.session_id, confirm=body.confirm, confirm_question=body.confirm_question
         )
+        await _queue_learn_checklist(session, goal, background_tasks)
     except DeepSeekNotConfiguredError as exc:
         raise HTTPException(503, str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
@@ -1076,6 +1074,7 @@ def _message_out(asst: Any) -> dict[str, Any]:
 async def post_goal_chat_stream(
     goal_id: str,
     body: ChatMessageCreate,
+    background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_session),
     user: UserRow = Depends(require_user),
 ) -> StreamingResponse:
@@ -1103,6 +1102,7 @@ async def post_goal_chat_stream(
                 confirm=body.confirm,
                 confirm_question=body.confirm_question,
             )
+            await _queue_learn_checklist(session, goal, background_tasks)
             await queue.put({"type": "done", "message": _message_out(asst)})
         except DeepSeekNotConfiguredError as exc:
             await queue.put({"type": "error", "message": str(exc)})
@@ -1844,6 +1844,32 @@ async def _produce_chat_inbox_job(goal_id: str, user_id: str, brief: str) -> Non
             await session.commit()
 
 
+async def _queue_learn_checklist(session: AsyncSession, goal: GoalRow, background_tasks: BackgroundTasks) -> None:
+    """必填项还没确认时不生成清单；确认之后才排队。"""
+    if (goal.kind or "") != "learn_tech":
+        return
+    cfg = dict(goal.life_config or {})
+    if goal.clarifying_questions:
+        job = cfg.get("study_job") if isinstance(cfg.get("study_job"), dict) else {}
+        if job.get("status") != "held":
+            cfg["study_job"] = {"status": "held", "reason": "waiting for required fields"}
+            goal.life_config = cfg
+            flag_modified(goal, "life_config")
+            await session.commit()
+        return
+    study = cfg.get("study") if isinstance(cfg.get("study"), dict) else None
+    if isinstance(study, dict) and study.get("weeks"):
+        return
+    job = cfg.get("study_job") if isinstance(cfg.get("study_job"), dict) else {}
+    if job.get("status") == "running":
+        return
+    cfg["study_job"] = {"status": "running", "started_at": datetime.now(timezone.utc).isoformat()}
+    goal.life_config = cfg
+    flag_modified(goal, "life_config")
+    await session.commit()
+    background_tasks.add_task(_learn_checklist_job, goal.id)
+
+
 async def _learn_checklist_job(goal_id: str) -> None:
     """创建后在后台生成任务名和每周清单，不占用创建请求。"""
     import logging
@@ -1856,6 +1882,13 @@ async def _learn_checklist_job(goal_id: str) -> None:
     async with SessionLocal() as session:
         goal = await session.get(GoalRow, goal_id)
         if not goal:
+            return
+        if goal.clarifying_questions:
+            cfg = dict(goal.life_config or {})
+            cfg["study_job"] = {"status": "held", "reason": "waiting for required fields"}
+            goal.life_config = cfg
+            flag_modified(goal, "life_config")
+            await session.commit()
             return
         cfg = dict(goal.life_config or {})
         try:

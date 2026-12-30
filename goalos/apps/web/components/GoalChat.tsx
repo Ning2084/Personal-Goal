@@ -68,6 +68,8 @@ export function GoalChat({
   lifeConfig,
   sessionId,
   goalStatus,
+  reviewBusy,
+  onReviewWeek,
   onRefresh,
 }: {
   goalId: string;
@@ -77,6 +79,8 @@ export function GoalChat({
   lifeConfig?: Record<string, unknown>;
   sessionId?: string;
   goalStatus?: string;
+  reviewBusy?: boolean;
+  onReviewWeek?: (week: number) => void;
   onRefresh?: () => void;
 }) {
   const { user } = useAuth();
@@ -87,7 +91,7 @@ export function GoalChat({
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<Approval[]>([]);
   const [results, setResults] = useState<LifeResult[]>([]);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(goalKind === "learn_tech");
   const [wide, setWide] = useState(false);
   const [reading, setReading] = useState<LifeResult | null>(null);
   const [qIndex, setQIndex] = useState(0);
@@ -311,18 +315,26 @@ export function GoalChat({
               const text = m.role === "user" ? m.content : visibleText(m.content);
               if (!text) return null;
               return (
-                <div key={m.id} className={m.role === "user" ? "flex justify-end" : ""}>
-                  <div className={`max-w-[85%] whitespace-pre-wrap text-sm leading-relaxed ${m.role === "user" ? "rounded-2xl bg-[#F3F3F4] px-4 py-2 text-ink" : "text-ink"}`}>
+                <div key={m.id} className={m.role === "user" ? "flex justify-end" : "flex justify-start"}>
+                  <div
+                    className={`max-w-[85%] whitespace-pre-wrap text-sm leading-relaxed text-ink ${
+                      m.role === "user"
+                        ? "rounded-2xl bg-[#F3F3F4] px-4 py-2"
+                        : "rounded-2xl border border-[#E6E6E8] bg-[#FAFAFA] px-4 py-3"
+                    }`}
+                  >
                     {text}
                   </div>
                 </div>
               );
             })
           )}
-          {live && !reading ? (
-            <div className="max-w-[85%] whitespace-pre-wrap text-sm leading-relaxed text-ink">{live}</div>
+          {live && !reading && !showInfo ? (
+            <div className="flex justify-start">
+              <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl border border-[#E6E6E8] bg-[#FAFAFA] px-4 py-3 text-sm leading-relaxed text-ink">{live}</div>
+            </div>
           ) : null}
-          {busy && !live && !reading && <p className="text-sm text-[#5C5C5C]">...</p>}
+          {busy && !live && !reading && !showInfo && <p className="text-sm text-[#5C5C5C]">...</p>}
           {stopped && <p className="text-sm text-[#5C5C5C]">已停下</p>}
         </div>
         {error && <p className="px-4 pb-1 text-xs text-amber">{error}</p>}
@@ -393,12 +405,15 @@ export function GoalChat({
         </div>
       </div>
       {open && (
-        <aside className={`flex shrink-0 flex-col border-l border-[#E6E6E8] bg-[#FAFAFA] ${wide ? "w-[28rem]" : "w-72"}`}>
+        <aside className={`flex shrink-0 flex-col border-l border-[#E6E6E8] bg-[#FAFAFA] ${wide ? "w-[28rem]" : "w-80"}`}>
           <div className="flex items-center justify-end border-b border-[#E6E6E8] px-3 py-2">
             <button type="button" className="text-xs text-[#5C5C5C]" onClick={() => setWide((v) => !v)}>
               {wide ? "缩小" : "扩大"}
             </button>
           </div>
+          {goalKind === "learn_tech" ? (
+            <TaskList lifeConfig={lifeConfig} waiting={Boolean(question)} busy={reviewBusy} onReview={onReviewWeek} />
+          ) : null}
           <div className="border-b border-[#E6E6E8] p-4">
             <div className="text-sm font-medium text-ink">用户画像</div>
             <dl className="mt-3">
@@ -427,6 +442,87 @@ export function GoalChat({
             ))}
           </div>
         </aside>
+      )}
+    </div>
+  );
+}
+
+type StudyWeek = {
+  index: number;
+  title?: string;
+  requirements?: string[];
+  acceptance?: string;
+  status?: string;
+  outcome?: string;
+  started_on?: string;
+  due_on?: string;
+};
+
+function weekStateLabel(week: StudyWeek): string {
+  if (week.outcome === "early") return "提前完成";
+  if (week.outcome === "late") return "超时完成";
+  if (week.outcome === "done") return "完成";
+  if (week.outcome === "missed") return "未完成";
+  if (week.status === "passed") return "完成";
+  return "";
+}
+
+function TaskList({
+  lifeConfig,
+  waiting,
+  busy,
+  onReview,
+}: {
+  lifeConfig?: Record<string, unknown>;
+  waiting: boolean;
+  busy?: boolean;
+  onReview?: (week: number) => void;
+}) {
+  const study = (lifeConfig?.study || {}) as { current_week?: number; weeks?: StudyWeek[] };
+  const job = (lifeConfig?.study_job || {}) as { status?: string };
+  const weeks = Array.isArray(study.weeks) ? study.weeks : [];
+  const current = Number(study.current_week || 1);
+  return (
+    <div className="max-h-[46%] overflow-y-auto border-b border-[#E6E6E8] p-4">
+      <div className="text-sm font-medium text-ink">任务清单</div>
+      {!weeks.length ? (
+        <p className="mt-2 text-sm leading-relaxed text-[#6E6E6E]">
+          {waiting || job.status === "held"
+            ? "确认周数之后才会生成，现在先停在这里。"
+            : job.status === "failed"
+              ? "清单没有生成出来。"
+              : "任务清单还在生成。"}
+        </p>
+      ) : (
+        <div className="mt-3 space-y-3">
+          {weeks.map((week) => {
+            const requirement = (week.requirements || []).find((item) => item.trim()) || week.acceptance || week.title || "";
+            const label = weekStateLabel(week);
+            const canReview = week.index === current && week.status !== "passed";
+            return (
+              <div key={week.index} className="rounded-xl border border-[#E6E6E8] bg-white px-3 py-3">
+                <div className="text-sm font-medium text-ink">
+                  第{week.index}周 {week.title}
+                </div>
+                <p className="mt-0.5 font-mono text-[11px] tabular-nums text-[#6E6E6E]">
+                  {week.started_on || "—"} 至 {week.due_on || "—"}
+                </p>
+                {requirement ? <p className="mt-2 text-sm leading-relaxed text-ink/85">{requirement}</p> : null}
+                <div className="mt-2 flex items-center gap-2">
+                  {label ? <span className={`text-xs ${label === "未完成" ? "text-[#D4552B]" : "text-[#5C5C5C]"}`}>{label}</span> : null}
+                  <button
+                    type="button"
+                    className="rounded-lg bg-[#F3F3F4] px-2.5 py-1 text-xs text-ink hover:bg-[#EAEAEB] disabled:opacity-40"
+                    disabled={!canReview || busy || !onReview}
+                    onClick={() => onReview?.(week.index)}
+                  >
+                    核对完成
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
       )}
     </div>
   );
@@ -485,7 +581,7 @@ function AskCard({
             <button
               key={opt.title}
               type="button"
-              className="flex w-full items-center gap-3 rounded-xl px-1 py-2 text-left hover:bg-[#F7F7F8]"
+              className="flex min-h-12 w-full items-center gap-3 rounded-xl px-1 py-3 text-left hover:bg-[#F7F7F8]"
               onClick={opt.onPick}
             >
               <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[#E0E0E2] text-xs text-[#5C5C5C]">
@@ -500,7 +596,7 @@ function AskCard({
       ) : null}
       {onSubmitOther ? (
         <form
-          className="mt-1 flex items-center gap-3 rounded-xl px-1 py-2"
+          className="mt-1 flex min-h-12 items-center gap-3 rounded-xl px-1 py-3"
           onSubmit={(e) => {
             e.preventDefault();
             onSubmitOther();
@@ -519,7 +615,7 @@ function AskCard({
             disabled={disabled}
             writingsuggestions="false"
             placeholder="输入其他答案"
-            className="plain-input h-8 min-w-0 flex-1 border-0 bg-transparent text-sm text-ink shadow-none outline-none ring-0 placeholder:text-[#8A8A8A] focus:border-0 focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0 disabled:opacity-50"
+            className="plain-input h-10 w-56 max-w-[14rem] shrink-0 border-0 bg-transparent text-sm text-ink shadow-none outline-none ring-0 placeholder:text-[#8A8A8A] focus:border-0 focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0 disabled:opacity-50"
             onChange={(e) => onOther?.(e.target.value)}
           />
           <button

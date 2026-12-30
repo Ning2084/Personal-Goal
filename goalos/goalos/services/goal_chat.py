@@ -339,6 +339,7 @@ async def _hold_for_required(goal: GoalRow) -> None:
     """必要信息还没确认时停下推进，等用户选完再继续。"""
     goal.status = GoalStatus.WAITING_USER.value
     cfg = dict(goal.life_config or {})
+    cfg["study_job"] = {"status": "held", "reason": "waiting for required fields"}
     temporal = dict(cfg.get("temporal") or {})
     wid = temporal.get("workflow_id")
     if wid:
@@ -351,8 +352,8 @@ async def _hold_for_required(goal: GoalRow) -> None:
         temporal["workflow_id"] = None
         temporal["stop_reason"] = "waiting for required fields"
         cfg["temporal"] = temporal
-        goal.life_config = cfg
-        flag_modified(goal, "life_config")
+    goal.life_config = cfg
+    flag_modified(goal, "life_config")
 
 
 _EMPTY_REPLY = "（模型未返回内容）"
@@ -394,6 +395,8 @@ async def chat(
     except ValueError:
         tone = "清晰、有帮助。"
         ns = None
+
+    from goalos.life_goals.clarify import holds_generation
 
     confirmed = (confirm or "").strip()
     if not confirmed:

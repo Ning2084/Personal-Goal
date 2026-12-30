@@ -4,6 +4,7 @@ from goalos.life_goals.clarify import (
     apply_confirmed,
     clear_satisfied_questions,
     field_already_answered,
+    holds_generation,
     missing_clarifications,
     recommend_for,
     reply_uses_confirmed,
@@ -72,3 +73,15 @@ def test_clear_stuck_waiting_user_when_location_present():
     assert clear_satisfied_questions(goal) is True
     assert goal.clarifying_questions == []
     assert goal.status == GoalStatus.DRAFT.value
+
+
+def test_long_goal_without_weeks_still_asks_and_holds_generation():
+    missing = missing_clarifications(
+        ("goal_text", "week_count"),
+        description="帮我建立一个长期目标：创建一个agent开发项目",
+        prefs={"goal_text": "创建一个agent开发项目"},
+    )
+    assert missing == ["请填写周数"]
+    assert holds_generation(missing) is True
+    assert holds_generation(missing, confirm="8周") is False
+    assert holds_generation([]) is False
