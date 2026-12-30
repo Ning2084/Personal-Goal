@@ -8,9 +8,12 @@ const TONES: KindTone[] = [
 ];
 
 const NAMED: Record<string, KindTone> = {
+  goal: TONES[0],
+  plan: TONES[1],
+  digest: TONES[2],
   news_brief: TONES[0],
   learn_tech: TONES[0],
-  daily_digest: TONES[0],
+  daily_digest: TONES[2],
   trip_plan: TONES[1],
   novel_reco: TONES[2],
   media_reco: TONES[2],

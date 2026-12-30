@@ -367,4 +367,53 @@ async def collect_metrics(session: AsyncSession, user_id: str) -> dict[str, Any]
             }
             for t in tools[:20]
         ],
+        "series": await _line_series(runs, tools),
     }
+
+
+async def _langfuse_latency() -> list[dict[str, Any]]:
+    if not settings.langfuse_enabled or not settings.langfuse_public_key or not settings.langfuse_secret_key:
+        return []
+    try:
+        import httpx
+
+        async with httpx.AsyncClient(timeout=2.5) as client:
+            res = await client.get(
+                f"{settings.langfuse_host.rstrip('/')}/api/public/traces",
+                params={"limit": 30},
+                auth=(settings.langfuse_public_key, settings.langfuse_secret_key),
+            )
+        if res.status_code != 200:
+            return []
+        points: list[dict[str, Any]] = []
+        for row in res.json().get("data") or []:
+            stamp = row.get("timestamp") or row.get("createdAt")
+            latency = row.get("latency")
+            if not stamp or not isinstance(latency, (int, float)):
+                continue
+            points.append({"t": stamp, "v": latency * 1000 if latency < 100 else latency})
+        return list(reversed(points))[-24:]
+    except Exception:
+        return []
+
+
+async def _line_series(runs: list[RunRow], tools: list[ToolCallRow]) -> list[dict[str, Any]]:
+    latency = [
+        {"t": t.created_at.isoformat(), "v": float((t.result or {}).get("duration_ms"))}
+        for t in reversed(tools)
+        if t.created_at and isinstance((t.result or {}).get("duration_ms"), (int, float))
+    ][-24:]
+    steps = [
+        {"t": r.created_at.isoformat(), "v": float(len(r.steps or []))}
+        for r in reversed(runs)
+        if r.created_at
+    ][-24:]
+    series: list[dict[str, Any]] = []
+    langfuse = await _langfuse_latency()
+    if langfuse:
+        series.append({"name": "Langfuse 延迟", "source": "langfuse", "points": langfuse})
+    if latency:
+        series.append({"name": "工具延迟", "source": "local", "points": latency})
+    if steps:
+        series.append({"name": "运行步数", "source": "local", "points": steps})
+    return series

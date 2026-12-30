@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import logging
+import re
 from typing import Any
+from uuid import uuid4
 
 import uvicorn
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
@@ -72,6 +76,7 @@ from goalos.schemas.models import (
     MemoryCreate,
     MemoryOut,
     MilestoneOut,
+    ProjectCreate,
     RunOut,
     TaskCreate,
     TaskOut,
@@ -303,12 +308,30 @@ def _goal_out(row: GoalRow) -> GoalOut:
     )
 
 
+def _user_public(user: UserRow) -> dict[str, Any]:
+    prefs = user.preferences if isinstance(user.preferences, dict) else {}
+    mode = str(prefs.get("approval_mode") or "ask")
+    if mode not in {"ask", "auto", "full"}:
+        mode = "ask"
+    return {
+        "id": user.id,
+        "email": user.email,
+        "name": user.name,
+        "username": str(prefs.get("username") or ""),
+        "daily_summary": bool(prefs.get("daily_summary")),
+        "notify_email": str(prefs.get("notify_email") or ""),
+        "mail_enabled": mail_enabled_for(prefs),
+        "mail_configured": smtp_configured(),
+        "approval_mode": mode,
+    }
+
+
 def _auth_payload(user: UserRow, token: str) -> dict[str, Any]:
     return {
         "access_token": token,
         "token_type": "bearer",
         "expires_in": settings.jwt_expire_minutes * 60,
-        "user": {"id": user.id, "email": user.email, "name": user.name},
+        "user": _user_public(user),
     }
 
 
@@ -376,22 +399,19 @@ async def auth_login(body: AuthLogin, session: AsyncSession = Depends(get_sessio
 
 @app.get("/api/auth/me")
 async def auth_me(user: UserRow = Depends(require_user)) -> dict[str, Any]:
-    prefs = user.preferences if isinstance(user.preferences, dict) else {}
-    return {
-        "id": user.id,
-        "email": user.email,
-        "name": user.name,
-        "daily_summary": bool(prefs.get("daily_summary")),
-        "notify_email": str(prefs.get("notify_email") or ""),
-        "mail_enabled": mail_enabled_for(prefs),
-        "mail_configured": smtp_configured(),
-    }
+    return _user_public(user)
+
+
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{2,20}$")
 
 
 class PreferencesIn(BaseModel):
     daily_summary: bool | None = None
     notify_email: str | None = None
     mail_enabled: bool | None = None
+    approval_mode: str | None = None
+    username: str | None = None
+    email: str | None = None
 
 
 @app.patch("/api/auth/me")
@@ -410,6 +430,31 @@ async def update_me(
         prefs["notify_email"] = email
     if body.mail_enabled is not None:
         prefs["mail_enabled"] = bool(body.mail_enabled)
+    if body.approval_mode is not None:
+        mode = body.approval_mode.strip().lower()
+        if mode not in {"ask", "auto", "full"}:
+            raise HTTPException(400, "权限档位只能是每次询问、自动审批或完全访问")
+        prefs["approval_mode"] = mode
+    if body.username is not None:
+        username = body.username.strip().lstrip("@")
+        if not _USERNAME_RE.fullmatch(username):
+            raise HTTPException(400, "请使用 2-20 个字母、数字、句点、下划线或连字符")
+        wanted = username.casefold()
+        others = (await session.execute(select(UserRow).where(UserRow.id != user.id))).scalars()
+        for other in others:
+            other_prefs = other.preferences if isinstance(other.preferences, dict) else {}
+            if str(other_prefs.get("username") or "").casefold() == wanted:
+                raise HTTPException(400, "该用户名已被使用")
+        prefs["username"] = username
+    if body.email is not None:
+        email = body.email.strip().lower()
+        if "@" not in email or email.startswith("@") or email.endswith("@") or " " in email:
+            raise HTTPException(400, "请输入有效的电子邮箱地址")
+        if email != user.email:
+            taken = (await session.execute(select(UserRow).where(UserRow.email == email))).scalar_one_or_none()
+            if taken:
+                raise HTTPException(400, "该电子邮箱已被使用")
+            user.email = email
     user.preferences = prefs
     flag_modified(user, "preferences")
     await session.commit()
@@ -638,21 +683,13 @@ async def create_goal(
     flag_modified(goal, "life_config")
 
     if kind.value == "learn_tech":
-        from goalos.life_goals.learn_pipeline import ensure_study
-        from goalos.llm.deepseek import get_deepseek_client
+        from goalos.life_goals.learn_pipeline import build_study_plan
 
-        try:
-            study = await ensure_study(goal, get_deepseek_client())
-            cfg = dict(goal.life_config or {})
-            cfg["study"] = study
-            goal.life_config = cfg
-            if study.get("title"):
-                goal.title = str(study["title"])
-            flag_modified(goal, "life_config")
-        except Exception as exc:  # noqa: BLE001
-            import logging
-
-            logging.getLogger("goalos.learn").warning("learn plan on create skipped goal err=%s", exc)
+        study = build_study_plan(goal)
+        cfg = dict(goal.life_config or {})
+        cfg["study"] = study
+        goal.life_config = cfg
+        flag_modified(goal, "life_config")
 
     # 任务专属 Memory：语气 + 命名空间 + 默认偏好
     mem = MemoryService(session)
@@ -688,7 +725,113 @@ async def create_goal(
     )
     await session.commit()
     await session.refresh(goal)
+    if kind.value == "learn_tech":
+        task = asyncio.create_task(_fill_learn_plan(goal.id))
+        _BACKGROUND_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_TASKS.discard)
     return _goal_out(goal)
+
+
+_BACKGROUND_TASKS: set[asyncio.Task[None]] = set()
+
+
+async def _fill_learn_plan(goal_id: str) -> None:
+    """周计划的模型稿较慢，且 JSON 可能不完整。创建请求先返回，这里再补具体周要求。"""
+    from goalos.db.base import SessionLocal
+    from goalos.life_goals.learn_pipeline import ensure_study
+    from goalos.llm.deepseek import get_deepseek_client
+
+    log = logging.getLogger("goalos.learn")
+    try:
+        async with SessionLocal() as session:
+            goal = await session.get(GoalRow, goal_id)
+            if goal is None:
+                return
+            study = await ensure_study(goal, get_deepseek_client())
+            cfg = dict(goal.life_config or {})
+            cfg["study"] = study
+            goal.life_config = cfg
+            if study.get("title"):
+                goal.title = str(study["title"])
+            flag_modified(goal, "life_config")
+            await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("learn plan background skipped goal=%s err=%s", goal_id, exc)
+
+
+def _new_chat_session(title: str) -> dict[str, str]:
+    return {
+        "id": f"ses_{uuid4().hex[:12]}",
+        "title": title,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.post("/api/projects", response_model=GoalOut)
+async def create_project(
+    body: ProjectCreate,
+    session: AsyncSession = Depends(get_session),
+    user: UserRow = Depends(require_user),
+) -> GoalOut:
+    """项目是一个文件夹，对应一个任务。里面的会话之后都服务这个任务。"""
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(400, "请填写项目名称")
+    ws = WorkspaceRow(root_path="")
+    session.add(ws)
+    await session.flush()
+    first = _new_chat_session("新会话")
+    goal = GoalRow(
+        user_id=user.id,
+        kind=GoalKind.NEWS_BRIEF.value,
+        title=title,
+        description=title,
+        status=GoalStatus.DRAFT.value,
+        life_config={
+            "is_project": True,
+            "sessions": [first],
+            "llm_provider": "deepseek",
+        },
+        workspace_id=ws.id,
+        token_budget=settings.default_token_budget,
+    )
+    session.add(goal)
+    await session.flush()
+    root = WorkspaceService().ensure(goal.id)
+    ws.goal_id = goal.id
+    ws.root_path = str(root)
+    session.add(
+        EventRow(
+            goal_id=goal.id,
+            kind="project_created",
+            message="Project folder created",
+            payload={"title": title, "session_id": first["id"]},
+        )
+    )
+    await session.commit()
+    await session.refresh(goal)
+    return _goal_out(goal)
+
+
+@app.post("/api/goals/{goal_id}/sessions", response_model=GoalOut)
+async def add_project_session(
+    goal_id: str,
+    session: AsyncSession = Depends(get_session),
+    user: UserRow = Depends(require_user),
+) -> GoalOut:
+    row = await _owned_goal(goal_id, session, user)
+    cfg = dict(row.life_config or {})
+    if not cfg.get("is_project"):
+        raise HTTPException(400, "只有项目可以添加会话")
+    sessions = [item for item in (cfg.get("sessions") or []) if isinstance(item, dict)]
+    title = "新会话" if not sessions else f"新会话 {len(sessions) + 1}"
+    sessions.append(_new_chat_session(title))
+    cfg["sessions"] = sessions
+    row.life_config = cfg
+    flag_modified(row, "life_config")
+    await session.commit()
+    await session.refresh(row)
+    return _goal_out(row)
 
 
 @app.get("/api/goals", response_model=list[GoalOut])
@@ -926,7 +1069,7 @@ async def post_goal_chat(
     from goalos.services.goal_chat import chat as goal_chat
 
     try:
-        asst = await goal_chat(session, goal, body.content)
+        asst = await goal_chat(session, goal, body.content, body.session_id)
     except DeepSeekNotConfiguredError as exc:
         raise HTTPException(503, str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
