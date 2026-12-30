@@ -25,7 +25,6 @@ body {
   color: var(--text-primary);
   background: var(--bg-canvas);
   min-height: 100vh;
-  caret-color: var(--accent-primary);
 }
 
 :focus-visible {
@@ -34,13 +33,17 @@ body {
 }
 
 textarea:focus,
-textarea:focus-visible {
+textarea:focus-visible,
+.plain-input:focus,
+.plain-input:focus-visible {
   outline: none;
+  box-shadow: none;
 }
 
 input,
-textarea {
-  caret-color: #1c1c1c;
+textarea,
+[contenteditable="true"] {
+  caret-color: auto;
 }
 
 * {

@@ -9,6 +9,10 @@ import { Composer } from "@/components/Composer";
 import { ResultBody } from "@/components/ResultBody";
 import { kindLabel } from "@/lib/formatContent";
 
+function isPlaceholder(message: ChatMessage) {
+  return message.role === "assistant" && ((message.content || "").trim() === "（模型未返回内容）" || message.metadata?.kind === "param_interrupt");
+}
+
 function visibleText(text: string) {
   return text
     .split("\n")
@@ -23,6 +27,39 @@ function fileName(title: string) {
   return `${base}.md`;
 }
 
+function suggest(question: string, corpus: string) {
+  const text = corpus || "";
+  if (question.includes("周")) {
+    const tagged = text.match(/(\d+)\s*周(?=\s*(?:做出|完成|计划|内|每周))/);
+    const nums = [...text.matchAll(/(\d+)\s*周/g)]
+      .filter((item) => !text.slice(Math.max(0, item.index! - 2), item.index).includes("第"))
+      .map((item) => Number(item[1]))
+      .filter((n) => n >= 2 && n <= 24);
+    const picked = tagged?.[1] || (nums.length ? String(Math.max(...nums)) : "");
+    if (picked) return { title: `${picked}周`, detail: `当前内容里写的是 ${picked} 周`, value: `${picked}周` };
+    return { title: "8周", detail: "未写明时按 8 周安排", value: "8周" };
+  }
+  if (question.includes("人数")) {
+    const found = text.match(/(\d+)\s*(?:人|位)/);
+    if (found) return { title: `${found[1]}人`, detail: `当前内容里写的是 ${found[1]} 人`, value: `${found[1]}人` };
+    return { title: "2人", detail: "未写明时按 2 人", value: "2人" };
+  }
+  const line = text.split("\n").map((part) => part.trim()).find((part) => part && !part.startsWith("请填写"));
+  if (line) return { title: line.slice(0, 18), detail: "按当前内容里已经写明的说法", value: line.slice(0, 80) };
+  return { title: "沿用当前内容", detail: "按已经写在对话里的说法", value: "按当前内容" };
+}
+
+function openClarify(rows: ChatMessage[]): string | null {
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const row = rows[i];
+    if (row.role === "user") return null;
+    if (row.role !== "assistant") continue;
+    if (row.metadata?.kind === "produce_clarify") return row.content.trim() || null;
+    return null;
+  }
+  return null;
+}
+
 export function GoalChat({
   goalId,
   goalKind,
@@ -30,6 +67,7 @@ export function GoalChat({
   questions = [],
   lifeConfig,
   sessionId,
+  goalStatus,
   onRefresh,
 }: {
   goalId: string;
@@ -38,6 +76,7 @@ export function GoalChat({
   questions?: string[];
   lifeConfig?: Record<string, unknown>;
   sessionId?: string;
+  goalStatus?: string;
   onRefresh?: () => void;
 }) {
   const { user } = useAuth();
@@ -52,6 +91,12 @@ export function GoalChat({
   const [wide, setWide] = useState(false);
   const [reading, setReading] = useState<LifeResult | null>(null);
   const [qIndex, setQIndex] = useState(0);
+  const [approvalIndex, setApprovalIndex] = useState(0);
+  const [other, setOther] = useState("");
+  const [live, setLive] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const logRef = useRef<HTMLDivElement>(null);
+  const held = useRef(false);
 
   const load = useCallback(async () => {
     const [rows, files, approvals] = await Promise.all([
@@ -82,9 +127,11 @@ export function GoalChat({
       if (!job) return;
       if (job.status === "running") {
         setBusy(true);
+        setLive(job.partial || "");
         return;
       }
       setBusy(false);
+      setLive("");
       if (job.status === "error") setError(job.error || "生成失败");
       void load();
     };
@@ -92,12 +139,14 @@ export function GoalChat({
     return subscribeChatJobs(apply);
   }, [goalId, sessionId, load]);
 
-  const question = questions[qIndex] || null;
-  const approval = pending[0];
+  const qCursor = questions.length ? Math.min(qIndex, questions.length - 1) : 0;
+  const question = questions[qCursor] || null;
+  const approvalAt = pending.length ? Math.min(approvalIndex, pending.length - 1) : 0;
+  const approval = pending[approvalAt] || null;
 
   async function send(text: string) {
     const trimmed = text.trim();
-    if (!trimmed || busy || chatJob(goalId, sessionId)?.status === "running") return;
+    if (!trimmed || busy || question || chatJob(goalId, sessionId)?.status === "running") return;
     setBusy(true);
     setStopped(false);
     setError(null);
@@ -114,11 +163,29 @@ export function GoalChat({
       },
     ]);
     try {
-      if (question) {
-        await api.answerGoal(goalId, { answers: { [question]: trimmed } });
-        setQIndex((n) => n + 1);
-      }
       await runChatInBackground(goalId, trimmed, sessionId);
+      if (!mounted.current) return;
+      await load();
+      onRefresh?.();
+    } catch (e) {
+      setError(String((e as Error).message || e));
+      await load().catch(() => undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirm(value: string) {
+    const trimmed = value.trim();
+    if (!trimmed || busy || chatJob(goalId, sessionId)?.status === "running") return;
+    const original = [...messages].reverse().find((item) => item.role === "user")?.content || trimmed;
+    setConfirmed(true);
+    setBusy(true);
+    setStopped(false);
+    setError(null);
+    setMessages((prev) => prev.filter((item) => !isPlaceholder(item)));
+    try {
+      await runChatInBackground(goalId, original, sessionId, trimmed, question || undefined);
       if (!mounted.current) return;
       await load();
       onRefresh?.();
@@ -140,15 +207,15 @@ export function GoalChat({
     }
   }
 
-  async function decide(decision: "APPROVED" | "REJECTED") {
-    if (!approval) return;
+  async function decide(decision: "APPROVED" | "REJECTED", target: Approval) {
     const label = decision === "APPROVED" ? "允许一次" : "拒绝";
     setMessages((prev) => [
       ...prev,
       { id: `tmp_${Date.now()}`, goal_id: goalId, role: "user", content: label, created_at: new Date().toISOString() },
     ]);
-    await api.decideApproval(approval.id, decision);
-    setPending((prev) => prev.filter((a) => a.id !== approval.id));
+    await api.decideApproval(target.id, decision);
+    setPending((prev) => prev.filter((a) => a.id !== target.id));
+    setApprovalIndex(0);
     await load();
   }
 
@@ -183,7 +250,33 @@ export function GoalChat({
     if (!sid) return sessionId === firstSession;
     return sid === sessionId;
   });
-  const plan = question ? `先确认：${question}` : "";
+  const clarify = openClarify(shown);
+  const infoPrompt = question || clarify || "";
+  const showApproval = Boolean(approval);
+  const showInfo = !showApproval && !confirmed && Boolean(infoPrompt);
+  const corpus = [goalTitle, ...shown.map((item) => item.content)].filter(Boolean).join("\n");
+  const suggested = infoPrompt ? suggest(infoPrompt, corpus) : null;
+
+  useEffect(() => {
+    setConfirmed(false);
+  }, [questions.join("\n"), clarify]);
+
+  useEffect(() => {
+    if (!showInfo) {
+      held.current = false;
+      return;
+    }
+    if (held.current) return;
+    if (goalStatus !== "ACTIVE" && goalStatus !== "RUNNING") return;
+    held.current = true;
+    void api.pauseGoal(goalId).then(() => onRefresh?.()).catch(() => undefined);
+  }, [showInfo, goalStatus, goalId, onRefresh]);
+
+  useEffect(() => {
+    const el = logRef.current;
+    if (!el || reading) return;
+    el.scrollTop = el.scrollHeight;
+  }, [live, messages.length, reading]);
 
   return (
     <div className="flex h-[calc(100vh-4.5rem)] min-h-[540px] overflow-hidden rounded-2xl border border-[#E6E6E8] bg-white">
@@ -203,7 +296,7 @@ export function GoalChat({
             </svg>
           </button>
         </div>
-        <div className={`flex-1 space-y-4 overflow-y-auto px-4 py-2 ${reading ? "" : "chat-log"}`}>
+        <div ref={logRef} className={`flex-1 space-y-4 overflow-y-auto px-4 py-2 ${reading ? "" : "chat-log"}`}>
           {reading ? (
             <div>
               <button type="button" className="mb-3 text-sm text-ink" onClick={() => setReading(null)}>
@@ -214,36 +307,89 @@ export function GoalChat({
             </div>
           ) : (
             shown.map((m) => {
+              if (isPlaceholder(m)) return null;
               const text = m.role === "user" ? m.content : visibleText(m.content);
               if (!text) return null;
               return (
                 <div key={m.id} className={m.role === "user" ? "flex justify-end" : ""}>
-                  <div className={`max-w-[85%] text-sm leading-relaxed ${m.role === "user" ? "rounded-2xl bg-[#F3F3F4] px-4 py-2 text-ink" : "text-ink"}`}>
+                  <div className={`max-w-[85%] whitespace-pre-wrap text-sm leading-relaxed ${m.role === "user" ? "rounded-2xl bg-[#F3F3F4] px-4 py-2 text-ink" : "text-ink"}`}>
                     {text}
                   </div>
                 </div>
               );
             })
           )}
-          {busy && !reading && (
-            <div className="text-sm text-[#5C5C5C]">
-              {plan ? <p>{plan}</p> : null}
-              <div className={plan ? "mt-2 flex items-center gap-3" : "flex items-center gap-3"}>
-                <span className="inline-flex items-center gap-1">
-                  思考
-                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-ink" />
-                </span>
-                <button type="button" className="text-[#D4552B]" onClick={() => void interrupt()}>
-                  停下
-                </button>
-              </div>
-            </div>
-          )}
+          {live && !reading ? (
+            <div className="max-w-[85%] whitespace-pre-wrap text-sm leading-relaxed text-ink">{live}</div>
+          ) : null}
+          {busy && !live && !reading && <p className="text-sm text-[#5C5C5C]">...</p>}
           {stopped && <p className="text-sm text-[#5C5C5C]">已停下</p>}
         </div>
         {error && <p className="px-4 pb-1 text-xs text-amber">{error}</p>}
         <div className="p-3">
-          <Composer value={input} onChange={setInput} onSubmit={(text) => void send(text)} disabled={busy} placeholder="输入消息，回车发送" />
+          {showApproval && approval ? (
+            <AskCard
+              prompt={(approval.risk_summary || approval.reason || "请确认是否允许").trim()}
+              index={approvalAt}
+              total={pending.length}
+              onPrev={() => setApprovalIndex((n) => Math.max(0, n - 1))}
+              onNext={() => setApprovalIndex((n) => Math.min(pending.length - 1, n + 1))}
+              options={[
+                {
+                  title: "允许一次",
+                  detail: (approval.action_summary || String(approval.arguments?.brief || "")).trim(),
+                  recommended: true,
+                  onPick: () => void decide("APPROVED", approval),
+                },
+                {
+                  title: "拒绝",
+                  detail: approval.reason && approval.reason !== (approval.risk_summary || "").trim() ? approval.reason : "",
+                  onPick: () => void decide("REJECTED", approval),
+                },
+              ]}
+            />
+          ) : null}
+          {showInfo && suggested ? (
+            <AskCard
+              prompt={infoPrompt}
+              index={question ? qCursor : 0}
+              total={question ? questions.length : 1}
+              onPrev={() => setQIndex((n) => Math.max(0, n - 1))}
+              onNext={() => setQIndex((n) => Math.min(questions.length - 1, n + 1))}
+              options={[
+                {
+                  title: suggested.title,
+                  detail: suggested.detail,
+                  recommended: true,
+                  onPick: () => void confirm(suggested.value),
+                },
+              ]}
+              other={other}
+              onOther={setOther}
+              disabled={busy}
+              onSubmitOther={() => {
+                const text = other.trim();
+                if (!text || busy) return;
+                setOther("");
+                void confirm(text);
+              }}
+              onIndifferent={() => {
+                if (busy) return;
+                setOther("");
+                void confirm("无偏好");
+              }}
+            />
+          ) : null}
+          {!showApproval && !showInfo ? (
+            <Composer
+              value={input}
+              onChange={setInput}
+              onSubmit={(text) => void send(text)}
+              disabled={busy}
+              onStop={() => void interrupt()}
+              placeholder="输入消息，回车发送"
+            />
+          ) : null}
         </div>
       </div>
       {open && (
@@ -282,6 +428,113 @@ export function GoalChat({
           </div>
         </aside>
       )}
+    </div>
+  );
+}
+
+function AskCard({
+  prompt,
+  index,
+  total,
+  onPrev,
+  onNext,
+  options,
+  other = "",
+  onOther,
+  onSubmitOther,
+  onIndifferent,
+  disabled,
+}: {
+  prompt: string;
+  index: number;
+  total: number;
+  onPrev: () => void;
+  onNext: () => void;
+  options?: { title: string; detail: string; recommended?: boolean; onPick: () => void }[];
+  other?: string;
+  onOther?: (value: string) => void;
+  onSubmitOther?: () => void;
+  onIndifferent?: () => void;
+  disabled?: boolean;
+}) {
+  return (
+    <div className="rounded-2xl border border-[#E6E6E8] bg-white px-4 py-3.5 shadow-[0_8px_24px_rgba(0,0,0,0.06)]">
+      <div className="flex items-start gap-3">
+        <p className="min-w-0 flex-1 text-sm leading-relaxed text-ink">{prompt}</p>
+        {total > 1 ? (
+          <div className="flex shrink-0 items-center gap-1 pt-0.5 text-xs text-[#6E6E6E]">
+            <button type="button" className="rounded p-0.5 hover:bg-[#F3F3F4] disabled:opacity-30" aria-label="上一条" disabled={index <= 0} onClick={onPrev}>
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
+                <path d="M10 3.5 5.5 8 10 12.5" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </button>
+            <span className="tabular-nums">
+              {index + 1}/{total}
+            </span>
+            <button type="button" className="rounded p-0.5 hover:bg-[#F3F3F4] disabled:opacity-30" aria-label="下一条" disabled={index >= total - 1} onClick={onNext}>
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
+                <path d="M6 3.5 10.5 8 6 12.5" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </button>
+          </div>
+        ) : null}
+      </div>
+      {options && options.length > 0 ? (
+        <div className="mt-2">
+          {options.map((opt, i) => (
+            <button
+              key={opt.title}
+              type="button"
+              className="flex w-full items-center gap-3 rounded-xl px-1 py-2 text-left hover:bg-[#F7F7F8]"
+              onClick={opt.onPick}
+            >
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[#E0E0E2] text-xs text-[#5C5C5C]">
+                {i + 1}
+              </span>
+              <span className="shrink-0 text-sm font-medium text-ink">{opt.title}</span>
+              {opt.recommended ? <span className="shrink-0 rounded-full bg-[#F3F3F4] px-2 py-0.5 text-xs text-[#5C5C5C]">推荐</span> : null}
+              {opt.detail ? <span className="min-w-0 flex-1 truncate text-sm text-[#6E6E6E]">{opt.detail}</span> : null}
+            </button>
+          ))}
+        </div>
+      ) : null}
+      {onSubmitOther ? (
+        <form
+          className="mt-1 flex items-center gap-3 rounded-xl px-1 py-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            onSubmitOther();
+          }}
+        >
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[#E0E0E2] text-xs text-[#5C5C5C]">
+            {(options?.length || 0) + 1}
+          </span>
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center text-[#6E6E6E]">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
+              <path d="M9.2 3.2 12.8 6.8 6 13.5H2.5V10L9.2 3.2Z" strokeLinejoin="round" />
+            </svg>
+          </span>
+          <input
+            value={other}
+            disabled={disabled}
+            writingsuggestions="false"
+            placeholder="输入其他答案"
+            className="plain-input h-8 min-w-0 flex-1 border-0 bg-transparent text-sm text-ink shadow-none outline-none ring-0 placeholder:text-[#8A8A8A] focus:border-0 focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0 disabled:opacity-50"
+            onChange={(e) => onOther?.(e.target.value)}
+          />
+          <button
+            type="button"
+            disabled={disabled}
+            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-[#F3F3F4] px-3 text-sm text-ink hover:bg-[#EAEAEB] disabled:opacity-50"
+            onClick={onIndifferent}
+          >
+            无偏好
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
+              <path d="M4 6.5 8 10.5 12 6.5" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </button>
+        </form>
+      ) : null}
     </div>
   );
 }

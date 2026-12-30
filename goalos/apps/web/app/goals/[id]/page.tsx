@@ -290,6 +290,7 @@ export default function GoalDetailPage() {
           questions={questions}
           lifeConfig={goal.life_config}
           sessionId={sessionId}
+          goalStatus={goal.status}
           onRefresh={() => void reload()}
         />
       )}
