@@ -65,6 +65,13 @@ def field_already_answered(field: str, *, description: str, prefs: dict[str, Any
     return any(marker in desc for marker in FIELD_MARKERS.get(field, ()))
 
 
+def holds_generation(questions: list[str] | None, *, confirm: str | None = None) -> bool:
+    """必填项还没确认时，清单和正文都不能先生成。"""
+    if (confirm or "").strip():
+        return False
+    return bool(questions)
+
+
 def missing_clarifications(
     required_fields: tuple[str, ...] | list[str],
     *,
@@ -80,6 +87,115 @@ def missing_clarifications(
             continue
         out.append(hint)
     return out
+
+
+def field_for_question(question: str, value: str = "") -> str | None:
+    ask = (question or "").strip()
+    for field, hint in FIELD_HINTS.items():
+        if ask and (ask == hint or hint in ask or ask in hint):
+            return field
+    if "周" in ask or re.fullmatch(r"\d+\s*周", (value or "").strip()):
+        return "week_count"
+    if "人数" in ask or re.fullmatch(r"\d+\s*[人位]", (value or "").strip()):
+        return "party_size"
+    if "预算" in ask:
+        return "budget_cny"
+    if "目标" in ask:
+        return "goal_text"
+    return None
+
+
+def _swap_week_count(text: str, count: str) -> str:
+    changed = False
+
+    def repl(found: re.Match[str]) -> str:
+        nonlocal changed
+        prefix = text[max(0, found.start() - 2) : found.start()]
+        if "第" in prefix:
+            return found.group(0)
+        changed = True
+        return f"{count}周"
+
+    updated = re.sub(r"\d+\s*周", repl, text or "")
+    if changed:
+        return updated
+    base = (text or "").rstrip()
+    return f"{base}\n周数：{count}周".strip()
+
+
+def apply_confirmed(prefs: dict[str, Any] | None, description: str, question: str, value: str) -> tuple[dict[str, Any], str]:
+    """把 interrupt 确认写进生成真正读取的偏好和描述，不用旁白代替。"""
+    stored = dict(prefs or {})
+    text = description or ""
+    raw = (value or "").strip()
+    if not raw or raw == "无偏好":
+        return stored, text
+    field = field_for_question(question, raw)
+    if field == "week_count":
+        found = re.search(r"(\d+)", raw)
+        if not found:
+            return stored, text
+        count = found.group(1)
+        stored["week_count"] = int(count)
+        return stored, _swap_week_count(text, count)
+    if field == "party_size":
+        found = re.search(r"(\d+)", raw)
+        if found:
+            stored["party_size"] = int(found.group(1))
+            if re.search(r"\d+\s*[人位]", text):
+                text = re.sub(r"\d+\s*[人位]", f"{found.group(1)}人", text, count=1)
+            else:
+                text = f"{text.rstrip()}\n人数：{found.group(1)}人".strip()
+            return stored, text
+    if field == "budget_cny":
+        found = re.search(r"(\d+)", raw)
+        if found:
+            stored["budget_cny"] = int(found.group(1))
+        else:
+            stored["budget_cny"] = raw
+        if "预算" in text:
+            text = re.sub(r"预算[:：]?\s*\d+\s*[元块]?", f"预算：{raw}", text, count=1)
+        else:
+            text = f"{text.rstrip()}\n预算：{raw}".strip()
+        return stored, text
+    if field == "goal_text":
+        stored["goal_text"] = raw
+        stored["tech_name"] = raw
+        return stored, text
+    if field:
+        stored[field] = raw
+        label = FIELD_HINTS[field].replace("请填写", "").replace("请选择", "").replace("请确认", "")
+        if label and label in text:
+            text = re.sub(rf"{re.escape(label)}[:：]?\s*\S+", f"{label}：{raw}", text, count=1)
+        else:
+            text = f"{text.rstrip()}\n{label}：{raw}".strip()
+    return stored, text
+
+
+def bind_request(text: str, question: str, value: str) -> str:
+    """模型看到的用户请求本身带上确认值，而不是系统提示里的一句附言。"""
+    _, bound = apply_confirmed({}, text, question, value)
+    return bound.strip() or (text or "").strip()
+
+
+def reply_uses_confirmed(reply: str, question: str, value: str) -> bool:
+    raw = (value or "").strip()
+    if not raw or raw == "无偏好":
+        return True
+    compact = re.sub(r"\s+", "", reply or "")
+    field = field_for_question(question, raw)
+    if field == "week_count":
+        found = re.search(r"(\d+)", raw)
+        if not found:
+            return re.sub(r"\s+", "", raw) in compact
+        count = found.group(1)
+        words = {"1": "一", "2": "二", "3": "三", "4": "四", "5": "五", "6": "六", "7": "七", "8": "八", "9": "九", "10": "十", "12": "十二"}
+        return f"{count}周" in compact or f"{words.get(count, '')}周" in compact
+    if field == "party_size":
+        found = re.search(r"(\d+)", raw)
+        return bool(found and f"{found.group(1)}人" in compact)
+    needle = re.sub(r"\s+", "", raw)
+    return bool(needle) and needle[:24] in compact
 
 
 def recommend_for(question: str, corpus: str) -> dict[str, Any]:

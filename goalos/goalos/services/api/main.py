@@ -1043,7 +1043,9 @@ async def post_goal_chat(
     from goalos.services.goal_chat import chat as goal_chat
 
     try:
-        asst = await goal_chat(session, goal, body.content, body.session_id, confirm=body.confirm)
+        asst = await goal_chat(
+            session, goal, body.content, body.session_id, confirm=body.confirm, confirm_question=body.confirm_question
+        )
     except DeepSeekNotConfiguredError as exc:
         raise HTTPException(503, str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
@@ -1085,11 +1087,22 @@ async def post_goal_chat_stream(
     queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
     async def on_delta(text: str) -> None:
+        if text == "\0":
+            await queue.put({"type": "reset"})
+            return
         await queue.put({"type": "delta", "text": text})
 
     async def run() -> None:
         try:
-            asst = await goal_chat(session, goal, body.content, body.session_id, on_delta=on_delta, confirm=body.confirm)
+            asst = await goal_chat(
+                session,
+                goal,
+                body.content,
+                body.session_id,
+                on_delta=on_delta,
+                confirm=body.confirm,
+                confirm_question=body.confirm_question,
+            )
             await queue.put({"type": "done", "message": _message_out(asst)})
         except DeepSeekNotConfiguredError as exc:
             await queue.put({"type": "error", "message": str(exc)})
@@ -1511,12 +1524,14 @@ async def answer_clarifications(
     note = body.get("note")
     answer_text = "；".join(f"{k}: {v}" for k, v in answers.items()) if answers else ""
     extra = "\n".join(x for x in (note, answer_text) if x)
+    from goalos.life_goals.clarify import apply_confirmed
+
     cfg = dict(row.life_config or {})
     prefs = dict(cfg.get("preferences") or {})
+    desc = row.description or ""
     for key, value in answers.items():
-        found = re.search(r"(\d+)", str(value))
-        if "周" in str(key) and found:
-            prefs["week_count"] = int(found.group(1))
+        prefs, desc = apply_confirmed(prefs, desc, str(key), str(value))
+    row.description = desc
     if prefs:
         cfg["preferences"] = prefs
         row.life_config = cfg

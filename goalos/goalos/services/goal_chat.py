@@ -381,6 +381,7 @@ async def chat(
     session_id: str | None = None,
     on_delta: Any = None,
     confirm: str | None = None,
+    confirm_question: str | None = None,
 ) -> ChatMessageRow:
     require_deepseek_configured()
     kind_raw = goal.kind or (goal.life_config or {}).get("kind") or GoalKind.NEWS_BRIEF.value
@@ -404,8 +405,23 @@ async def chat(
     history = await list_messages(session, goal.id, limit=40)
     if confirmed:
         await _drop_placeholder_reply(session, goal.id)
+        if confirmed != "无偏好":
+            from goalos.life_goals.clarify import apply_confirmed
+
+            cfg = dict(goal.life_config or {})
+            stored = dict(cfg.get("preferences") or {})
+            stored, desc = apply_confirmed(stored, goal.description or "", confirm_question or "", confirmed)
+            cfg["preferences"] = stored
+            goal.life_config = cfg
+            goal.description = desc
+            flag_modified(goal, "life_config")
+            await session.flush()
+        goal.clarifying_questions = []
+        flag_modified(goal, "clarifying_questions")
+        if goal.status == GoalStatus.WAITING_USER.value:
+            goal.status = GoalStatus.DRAFT.value
         history = await list_messages(session, goal.id, limit=40)
-    elif goal.clarifying_questions:
+    elif holds_generation(list(goal.clarifying_questions or [])):
         from goalos.life_goals.clarify import recommend_for
 
         await _hold_for_required(goal)
@@ -423,7 +439,7 @@ async def chat(
         await session.refresh(held)
         return held
     kind_key_early = str(kind_raw or "").lower()
-    if (not is_project) and _is_life_task(kind_key_early) and _should_collect_official(history, user_text):
+    if (not confirmed) and (not is_project) and _is_life_task(kind_key_early) and _should_collect_official(history, user_text):
         official = await _collect_official_produce(session, goal, kind_key_early, history)
         if official is not None:
             _bind_session(official, session_id)
@@ -535,8 +551,14 @@ async def chat(
             "对话历史已持久保存在本任务下，关闭电脑后仍可继续。"
         )
 
-    if confirmed:
-        system += f"\n用户已确认必要信息：{confirmed}。这不是新的提问。请直接完成上一条用户请求，把这个信息写进结果。"
+    if confirmed and confirmed != "无偏好":
+        week = (goal.life_config or {}).get("preferences", {}).get("week_count")
+        fact = f"{week}周" if week else confirmed
+        system += (
+            f"\n任务数据里已经写上的确认值是「{fact}」。"
+            "正文必须使用这个值：周数、人数、地点、预算若与它冲突，以它为准。"
+            "不要只在开头提一句，计划的长度和称呼都要按它写。"
+        )
 
     if is_project:
         current = session_names.get(session_id or "", "当前会话")
@@ -554,6 +576,18 @@ async def chat(
                 if origin and origin != session_id:
                     text = f"（来自会话「{session_names.get(origin, '其他会话')}」）{text}"
             messages_for_model.append({"role": m.role, "content": text})
+
+    if confirmed and confirmed != "无偏好":
+        from goalos.life_goals.clarify import bind_request
+
+        for index in range(len(messages_for_model) - 1, 0, -1):
+            if messages_for_model[index]["role"] != "user":
+                continue
+            messages_for_model[index] = {
+                "role": "user",
+                "content": bind_request(messages_for_model[index]["content"], confirm_question or "", confirmed),
+            }
+            break
 
     client = get_deepseek_client()
     parts: list[str] = []
@@ -573,6 +607,11 @@ async def chat(
         if reply and on_delta is not None:
             await on_delta(reply)
     reply = reply or _EMPTY_REPLY
+    if confirmed and confirmed != "无偏好":
+        from goalos.life_goals.clarify import reply_uses_confirmed
+
+        if not reply_uses_confirmed(reply, confirm_question or "", confirmed):
+            raise RuntimeError(f"生成正文没有写入已确认的「{confirmed}」")
     if _is_life_task(kind_key) and (_looks_like_agent_jargon(reply) or _looks_like_inbox_refusal(reply)):
         retry = await client.client.chat.completions.create(
             model=client.model,

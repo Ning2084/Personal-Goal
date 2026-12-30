@@ -12,6 +12,7 @@ type Props = {
   disabled?: boolean;
   placeholder?: string;
   onNeedLogin?: () => void;
+  onStop?: () => void;
 };
 
 const QUICK = [
@@ -19,7 +20,7 @@ const QUICK = [
   { id: "plan", label: "计划", text: "把这个目标拆成可执行的计划。", chip: "bg-[#E7F3EC] text-[#3C8F68]" },
 ];
 
-export function Composer({ value, onChange, onSubmit, disabled, placeholder, onNeedLogin }: Props) {
+export function Composer({ value, onChange, onSubmit, disabled, placeholder, onNeedLogin, onStop }: Props) {
   const { user, refreshMe } = useAuth();
   const ref = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -199,6 +200,7 @@ export function Composer({ value, onChange, onSubmit, disabled, placeholder, onN
       <div className="relative">
       <textarea
         ref={ref}
+        writingsuggestions="false"
         className="max-h-36 min-h-12 w-full resize-none bg-transparent px-1 py-2 text-sm text-ink outline-none placeholder:text-[#8A8A8A] focus:outline-none focus-visible:outline-none"
         placeholder={placeholder || "输入消息，回车发送"}
         value={value}
@@ -351,17 +353,16 @@ export function Composer({ value, onChange, onSubmit, disabled, placeholder, onN
           <button
             type="button"
             className={`flex h-8 w-8 items-center justify-center rounded-lg text-white ${
-              sending ? "cursor-not-allowed bg-[#C8C8CC]" : canSend ? "bg-[#1F7A4D] hover:bg-[#186540]" : "cursor-not-allowed bg-[#D9D9DC]"
+              sending ? "bg-[#1C1C1C] hover:bg-black" : canSend ? "bg-[#1F7A4D] hover:bg-[#186540]" : "cursor-not-allowed bg-[#D9D9DC]"
             }`}
-            aria-label={sending ? "正在生成" : "发送"}
-            aria-disabled={sending || !canSend}
-            disabled={!canSend}
-            onClick={() => submit(value)}
+            aria-label={sending ? "停下" : "发送"}
+            aria-disabled={!sending && !canSend}
+            disabled={sending ? !onStop : !canSend}
+            onClick={() => (sending ? onStop?.() : submit(value))}
           >
             {sending ? (
-              <svg width="14" height="14" viewBox="0 0 16 16" className="animate-spin" aria-hidden>
-                <circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" strokeWidth="1.8" opacity="0.35" />
-                <path d="M8 2.5a5.5 5.5 0 0 1 5.5 5.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+              <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden>
+                <rect x="2" y="2" width="8" height="8" rx="1.5" fill="currentColor" />
               </svg>
             ) : (
               <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>

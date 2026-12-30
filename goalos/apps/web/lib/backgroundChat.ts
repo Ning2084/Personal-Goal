@@ -37,8 +37,15 @@ function publish(id: string, job: ChatJob) {
   emit();
 }
 
-async function readStream(goalId: string, text: string, sessionId: string | undefined, id: string, confirm?: string) {
-  const res = await api.chatStream(goalId, text, sessionId, confirm);
+async function readStream(
+  goalId: string,
+  text: string,
+  sessionId: string | undefined,
+  id: string,
+  confirm?: string,
+  confirmQuestion?: string,
+) {
+  const res = await api.chatStream(goalId, text, sessionId, confirm, confirmQuestion);
   if (res.status === 404) {
     await api.postChat(goalId, confirm ? `${text}\n已确认：${confirm}` : text, sessionId);
     return;
@@ -61,7 +68,10 @@ async function readStream(goalId: string, text: string, sessionId: string | unde
       const line = frame.split("\n").find((item) => item.startsWith("data:"));
       if (!line) continue;
       const data = JSON.parse(line.slice(5).trim()) as { type?: string; text?: string; message?: string };
-      if (data.type === "delta" && data.text) {
+      if (data.type === "reset") {
+        partial = "";
+        publish(id, { goalId, sessionId, status: "running", partial });
+      } else if (data.type === "delta" && data.text) {
         partial += data.text;
         publish(id, { goalId, sessionId, status: "running", partial });
       } else if (data.type === "error") {
@@ -72,12 +82,18 @@ async function readStream(goalId: string, text: string, sessionId: string | unde
 }
 
 /** 请求挂在模块上，离开页面不会中断。回复按片段推到页面，不等整段结束。 */
-export function runChatInBackground(goalId: string, text: string, sessionId?: string, confirm?: string) {
+export function runChatInBackground(
+  goalId: string,
+  text: string,
+  sessionId?: string,
+  confirm?: string,
+  confirmQuestion?: string,
+) {
   const id = key(goalId, sessionId);
   const current = jobs.get(id);
   if (current?.status === "running") return Promise.resolve();
   publish(id, { goalId, sessionId, status: "running", partial: "" });
-  return readStream(goalId, text, sessionId, id, confirm)
+  return readStream(goalId, text, sessionId, id, confirm, confirmQuestion)
     .then(() => {
       publish(id, { goalId, sessionId, status: "done" });
     })

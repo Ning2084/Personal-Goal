@@ -75,27 +75,7 @@ export default function HomePage() {
             <div className="max-w-[80%] rounded-2xl bg-[#F3F3F4] px-4 py-2 text-sm leading-relaxed text-ink">{sent}</div>
           </div>
         )}
-        {thinking && (
-          <div className="mb-4 w-full text-sm text-[#5C5C5C]">
-            <div className="flex items-center gap-3">
-              <span className="inline-flex items-center gap-1">
-                思考
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-ink" />
-              </span>
-              <button
-                type="button"
-                className="text-[#D4552B]"
-                onClick={() => {
-                  stopRef.current = true;
-                  setStopped(true);
-                  setThinking(false);
-                }}
-              >
-                停下
-              </button>
-            </div>
-          </div>
-        )}
+        {thinking && <p className="mb-4 w-full text-sm text-[#5C5C5C]">...</p>}
         {stopped && <p className="mb-4 w-full text-sm text-[#5C5C5C]">已停下</p>}
         {error && <p className="mb-4 text-sm text-amber">{error}</p>}
       </div>
@@ -125,6 +105,11 @@ export default function HomePage() {
         onChange={setInput}
         onSubmit={(text) => void start(text)}
         disabled={thinking}
+        onStop={() => {
+          stopRef.current = true;
+          setStopped(true);
+          setThinking(false);
+        }}
         onNeedLogin={user ? undefined : needLogin}
         placeholder="输入消息，回车发送"
       />

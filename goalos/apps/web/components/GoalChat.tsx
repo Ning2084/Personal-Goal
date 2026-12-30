@@ -146,7 +146,7 @@ export function GoalChat({
 
   async function send(text: string) {
     const trimmed = text.trim();
-    if (!trimmed || busy || chatJob(goalId, sessionId)?.status === "running") return;
+    if (!trimmed || busy || question || chatJob(goalId, sessionId)?.status === "running") return;
     setBusy(true);
     setStopped(false);
     setError(null);
@@ -163,10 +163,6 @@ export function GoalChat({
       },
     ]);
     try {
-      if (question) {
-        await api.answerGoal(goalId, { answers: { [question]: trimmed } });
-        setQIndex((n) => n + 1);
-      }
       await runChatInBackground(goalId, trimmed, sessionId);
       if (!mounted.current) return;
       await load();
@@ -189,11 +185,7 @@ export function GoalChat({
     setError(null);
     setMessages((prev) => prev.filter((item) => !isPlaceholder(item)));
     try {
-      if (question) {
-        await api.answerGoal(goalId, { answers: { [question]: trimmed } });
-        setQIndex((n) => n + 1);
-      }
-      await runChatInBackground(goalId, original, sessionId, trimmed);
+      await runChatInBackground(goalId, original, sessionId, trimmed, question || undefined);
       if (!mounted.current) return;
       await load();
       onRefresh?.();
@@ -315,7 +307,7 @@ export function GoalChat({
             </div>
           ) : (
             shown.map((m) => {
-              if ((busy || live) && isPlaceholder(m)) return null;
+              if (isPlaceholder(m)) return null;
               const text = m.role === "user" ? m.content : visibleText(m.content);
               if (!text) return null;
               return (
@@ -330,17 +322,7 @@ export function GoalChat({
           {live && !reading ? (
             <div className="max-w-[85%] whitespace-pre-wrap text-sm leading-relaxed text-ink">{live}</div>
           ) : null}
-          {busy && !live && !reading && (
-            <div className="flex items-center gap-3 text-sm text-[#5C5C5C]">
-              <span className="inline-flex items-center gap-1">
-                思考
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-ink" />
-              </span>
-              <button type="button" className="text-[#D4552B]" onClick={() => void interrupt()}>
-                停下
-              </button>
-            </div>
-          )}
+          {busy && !live && !reading && <p className="text-sm text-[#5C5C5C]">...</p>}
           {stopped && <p className="text-sm text-[#5C5C5C]">已停下</p>}
         </div>
         {error && <p className="px-4 pb-1 text-xs text-amber">{error}</p>}
@@ -399,7 +381,14 @@ export function GoalChat({
             />
           ) : null}
           {!showApproval && !showInfo ? (
-            <Composer value={input} onChange={setInput} onSubmit={(text) => void send(text)} disabled={busy} placeholder="输入消息，回车发送" />
+            <Composer
+              value={input}
+              onChange={setInput}
+              onSubmit={(text) => void send(text)}
+              disabled={busy}
+              onStop={() => void interrupt()}
+              placeholder="输入消息，回车发送"
+            />
           ) : null}
         </div>
       </div>
@@ -528,8 +517,9 @@ function AskCard({
           <input
             value={other}
             disabled={disabled}
+            writingsuggestions="false"
             placeholder="输入其他答案"
-            className="h-8 min-w-0 flex-1 bg-transparent text-sm text-ink outline-none placeholder:text-[#8A8A8A] disabled:opacity-50"
+            className="plain-input h-8 min-w-0 flex-1 border-0 bg-transparent text-sm text-ink shadow-none outline-none ring-0 placeholder:text-[#8A8A8A] focus:border-0 focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0 disabled:opacity-50"
             onChange={(e) => onOther?.(e.target.value)}
           />
           <button
