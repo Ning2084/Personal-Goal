@@ -1,189 +1,133 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import Link from "next/link";
-import { api, isActiveGoal, type Goal } from "@/lib/api";
-import { tactileClass } from "@/components/BackLink";
-import { buttonVariants } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
-import { kindLabel, longGoalTitle } from "@/lib/formatContent";
-import { kindTone } from "@/lib/kindTone";
-import { statusLabel } from "@/lib/labels";
-import { peekGoals, putGoals } from "@/lib/viewCache";
+import { useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import { BookOpen, Clapperboard, Map, Newspaper, UtensilsCrossed, type LucideIcon } from "lucide-react";
+import { api, notifyGoalsChanged } from "@/lib/api";
+import { runChatInBackground } from "@/lib/backgroundChat";
+import { useAuth } from "@/lib/auth";
+import { Composer } from "@/components/Composer";
 
-function TrashIcon() {
-  return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
-      <path d="M3.5 4.5h9M6.2 4.4V3.2h3.6v1.2M4.5 4.5l.5 8.2h6l.5-8.2" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
+const CHIPS: { label: string; kind: string; text: string; icon: LucideIcon; color: string }[] = [
+  { label: "新闻报道", kind: "news_brief", text: "帮我做一期新闻报道", icon: Newspaper, color: "#2F6FED" },
+  { label: "影视推荐", kind: "media_reco", text: "帮我推荐影视", icon: Clapperboard, color: "#7A45E6" },
+  { label: "旅游规划", kind: "trip_plan", text: "帮我做一次旅游规划", icon: Map, color: "#2F9E62" },
+  { label: "饭馆推荐", kind: "dining_reco", text: "帮我推荐饭馆", icon: UtensilsCrossed, color: "#E08A1E" },
+  { label: "小说推荐", kind: "novel_reco", text: "帮我推荐小说", icon: BookOpen, color: "#E24B8A" },
+];
 
-export default function DashboardPage() {
-  const [goals, setGoals] = useState<Goal[]>(() => peekGoals() ?? []);
-  const [loaded, setLoaded] = useState(() => peekGoals() !== null);
+export default function HomePage() {
+  const { user } = useAuth();
+  const router = useRouter();
+  const [input, setInput] = useState("");
+  const [sent, setSent] = useState<string | null>(null);
+  const [thinking, setThinking] = useState(false);
+  const [stopped, setStopped] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
-
-  const reload = () =>
-    api
-      .listGoals()
-      .then((rows) => {
-        putGoals(rows);
-        setGoals(rows);
-        setLoaded(true);
-      })
-      .catch((e) => setError(String(e.message || e)));
+  const stopRef = useRef(false);
+  const alive = useRef(true);
 
   useEffect(() => {
-    void reload();
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
   }, []);
 
-  const active = useMemo(() => goals.filter(isActiveGoal), [goals]);
-  const done = useMemo(() => goals.filter((g) => !isActiveGoal(g)), [goals]);
+  function needLogin() {
+    router.push("/login?next=%2F");
+  }
 
-  async function onDelete(g: Goal) {
-    if (
-      !confirm(
-        `确定删除任务「${g.title}」？\n将一并删除子任务、出刊、对话、审批与工作区等全部相关记录，且不可恢复。`
-      )
-    )
+  async function start(text: string, kind?: string) {
+    if (!user) {
+      needLogin();
       return;
-    setBusyId(g.id);
+    }
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    setSent(trimmed);
+    setInput("");
+    stopRef.current = false;
+    setStopped(false);
     setError(null);
+    setThinking(true);
     try {
-      await api.deleteGoal(g.id);
-      await reload();
+      const goal = kind
+        ? await api.activateLifeGoal(kind, trimmed)
+        : await api.createGoal(trimmed, trimmed.slice(0, 24), "learn_tech");
+      if (stopRef.current) return;
+      notifyGoalsChanged();
+      void runChatInBackground(goal.id, trimmed);
+      if (alive.current) router.push(`/goals/${goal.id}`);
     } catch (e) {
+      if (!alive.current) return;
       setError(String((e as Error).message || e));
-    } finally {
-      setBusyId(null);
+      setThinking(false);
     }
   }
 
-  function Row({ g }: { g: Goal }) {
-    const running = g.status === "ACTIVE" || g.status === "RUNNING";
-    const tone = kindTone(g.kind);
-    const label = kindLabel(g.kind);
-    const name = longGoalTitle(g);
-    return (
-      <div className="group relative cursor-pointer rounded-xl border border-[#E2DDD2] bg-[#FCFBF8] p-5 shadow-paper transition-all hover:border-[#C5BEB0] hover:bg-white">
-        <Link href={`/goals/${g.id}`} prefetch className="absolute inset-0 rounded-xl" aria-label={name} />
-        <div className="pointer-events-none flex items-start justify-between gap-3">
-          <div className="flex min-w-0 items-center gap-3">
-            <span
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg"
-              style={{ background: tone.bg, color: tone.fg }}
-            >
-              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
-                <rect x="2.5" y="2.5" width="11" height="11" rx="1.5" />
-                <path d="M5 6h6M5 8.5h4" strokeLinecap="round" />
-              </svg>
-            </span>
-            <div className="min-w-0 text-[15px] font-semibold text-ink">{name}</div>
-          </div>
-          {running ? (
-            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[#E7F2EC] px-2 py-0.5 font-mono text-[11px] text-[#2F7D57]">
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#2F7D57]" />
-              {statusLabel(g.status)}
-            </span>
-          ) : (
-            <span className="shrink-0 font-mono text-[11px] text-faint">{statusLabel(g.status)}</span>
-          )}
-        </div>
-        <div className="relative mt-4 flex items-center justify-between border-t border-[#EFECE4] pt-3">
-          <span className="pointer-events-none font-mono text-[11px] text-faint">{label}</span>
-          <div className="flex items-center gap-1">
-            <Link href={`/goals/${g.id}`} prefetch className={`${tactileClass} relative z-10 h-8`}>
-              打开
-              <span className="transition-transform group-hover:translate-x-0.5" aria-hidden>
-                →
-              </span>
-            </Link>
-            <button
-              type="button"
-              title="删除"
-              aria-label="删除任务"
-              disabled={busyId === g.id}
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                void onDelete(g);
-              }}
-              className="relative z-10 rounded-md p-1.5 text-faint opacity-0 transition hover:bg-[#F8E8E6] hover:text-danger group-hover:opacity-100 disabled:opacity-40"
-            >
-              <TrashIcon />
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <div className="space-y-8">
-      <section className="flex flex-wrap items-end justify-between gap-4 border-b border-line pb-5">
-        <div>
-          <h1 className="page-title">工作台</h1>
-          <p className="page-lead">进行中与已完成的任务。周期结果在收件箱查看。</p>
+    <div className="mx-auto flex min-h-[calc(100vh-4.5rem)] w-full max-w-3xl flex-col lg:min-h-[calc(100vh-3.5rem)]">
+      <div className={sent ? "chat-log flex w-full flex-1 flex-col justify-end pb-4" : "flex flex-1 flex-col items-center justify-center pb-8"}>
+        {!sent && <h1 className="text-center text-[28px] font-semibold tracking-tight text-ink">随时可以开始</h1>}
+        {sent && (
+          <div className="mb-4 flex w-full justify-end">
+            <div className="max-w-[80%] rounded-2xl bg-[#F3F3F4] px-4 py-2 text-sm leading-relaxed text-ink">{sent}</div>
+          </div>
+        )}
+        {thinking && (
+          <div className="mb-4 w-full text-sm text-[#5C5C5C]">
+            <div className="flex items-center gap-3">
+              <span className="inline-flex items-center gap-1">
+                思考
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-ink" />
+              </span>
+              <button
+                type="button"
+                className="text-[#D4552B]"
+                onClick={() => {
+                  stopRef.current = true;
+                  setStopped(true);
+                  setThinking(false);
+                }}
+              >
+                停下
+              </button>
+            </div>
+          </div>
+        )}
+        {stopped && <p className="mb-4 w-full text-sm text-[#5C5C5C]">已停下</p>}
+        {error && <p className="mb-4 text-sm text-amber">{error}</p>}
+      </div>
+      {!sent && (
+        <div className="mb-3 flex w-full flex-col items-start gap-2.5">
+          <p className="px-1 text-[13px] leading-none text-[#8A8A8E]">为你推荐</p>
+          <div className="flex flex-col items-start gap-2">
+            {CHIPS.map((chip) => {
+              const Icon = chip.icon;
+              return (
+                <button
+                  key={chip.kind}
+                  type="button"
+                  className="inline-flex min-h-10 items-center gap-2 rounded-full border border-[#E6E6E8] bg-white py-2 pl-3 pr-4 text-sm text-ink shadow-[0_1px_2px_rgba(0,0,0,0.04)] hover:border-[#D0D0D2]"
+                  onClick={() => void start(chip.text, chip.kind)}
+                >
+                  <Icon size={16} strokeWidth={2} color={chip.color} aria-hidden />
+                  {chip.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
-        <Link href="/create" prefetch className={buttonVariants()}>
-          + 创建任务
-        </Link>
-      </section>
-
-      {error && <Card className="border-amber/40 text-amber">{error}</Card>}
-
-      <section>
-        <div className="mb-3 flex items-center gap-2">
-          <h2 className="text-sm font-medium text-ink">进行中</h2>
-          <span className="rounded-full bg-[#EFEAE2] px-2 py-0.5 font-mono text-[11px] tabular-nums text-faint">
-            {loaded ? active.length : "—"}
-          </span>
-        </div>
-        <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
-          {active.map((g) => (
-            <Row key={g.id} g={g} />
-          ))}
-          {!active.length && (
-            <p className="col-span-full px-4 py-6 text-sm text-muted">
-              {loaded ? (
-                <>
-                  还没有进行中的任务。
-                  <Link href="/create" className="ml-2 text-moss underline underline-offset-2">
-                    创建任务
-                  </Link>
-                </>
-              ) : (
-                "正在打开工作台…"
-              )}
-            </p>
-          )}
-        </div>
-      </section>
-
-      <section>
-        <div className="mb-3 flex items-center gap-2">
-          <h2 className="text-sm font-medium text-ink">已完成</h2>
-          <span className="rounded-full bg-[#EFEAE2] px-2 py-0.5 font-mono text-[11px] tabular-nums text-faint">
-            {loaded ? done.length : "—"}
-          </span>
-        </div>
-        <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
-          {done.map((g) => (
-            <Row key={g.id} g={g} />
-          ))}
-          {!done.length && (
-            <p className="col-span-full flex items-center gap-2 rounded-xl border border-dashed border-[#D6D0C4] px-4 py-5 text-sm text-faint">
-              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
-                <circle cx="8" cy="8" r="5.25" />
-                <path d="M5.5 8.2 7.1 9.8 10.6 6.4" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-              还没有已完成的任务。
-            </p>
-          )}
-        </div>
-      </section>
+      )}
+      <Composer
+        value={input}
+        onChange={setInput}
+        onSubmit={(text) => void start(text)}
+        disabled={thinking}
+        onNeedLogin={user ? undefined : needLogin}
+        placeholder="输入消息，回车发送"
+      />
     </div>
   );
 }

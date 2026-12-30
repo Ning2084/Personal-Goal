@@ -302,13 +302,34 @@ async def _collect_official_produce(
     return row
 
 
+def _session_names(goal: GoalRow) -> dict[str, str]:
+    raw = (goal.life_config or {}).get("sessions")
+    names: dict[str, str] = {}
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict) and item.get("id"):
+                names[str(item["id"])] = str(item.get("title") or "会话")
+    return names
+
+
+def _bind_session(row: ChatMessageRow, session_id: str | None) -> None:
+    if not session_id:
+        return
+    meta = dict(row.metadata_json or {})
+    meta["session_id"] = session_id
+    row.metadata_json = meta
+
+
 async def chat(
     session: AsyncSession,
     goal: GoalRow,
     user_text: str,
+    session_id: str | None = None,
 ) -> ChatMessageRow:
     require_deepseek_configured()
     kind_raw = goal.kind or (goal.life_config or {}).get("kind") or GoalKind.NEWS_BRIEF.value
+    is_project = bool((goal.life_config or {}).get("is_project"))
+    session_names = _session_names(goal)
     try:
         profile = get_profile(kind_raw)
         tone = profile.tone_prompt
@@ -318,14 +339,16 @@ async def chat(
         ns = None
 
     user_row = ChatMessageRow(goal_id=goal.id, role="user", content=user_text.strip())
+    _bind_session(user_row, session_id)
     session.add(user_row)
     await session.flush()
 
     history = await list_messages(session, goal.id, limit=40)
     kind_key_early = str(kind_raw or "").lower()
-    if _is_life_task(kind_key_early) and _should_collect_official(history, user_text):
+    if (not is_project) and _is_life_task(kind_key_early) and _should_collect_official(history, user_text):
         official = await _collect_official_produce(session, goal, kind_key_early, history)
         if official is not None:
+            _bind_session(official, session_id)
             await session.commit()
             await session.refresh(official)
             return official
@@ -434,10 +457,22 @@ async def chat(
             "对话历史已持久保存在本任务下，关闭电脑后仍可继续。"
         )
 
+    if is_project:
+        current = session_names.get(session_id or "", "当前会话")
+        system += (
+            f"\n这是项目「{goal.title}」中的会话。文件夹里的每个会话都服务于这同一个任务，上下文共享。"
+            f"当前会话是「{current}」。其他会话的原话会标出来源；回答写给当前会话，并沿用已经确认的事实和决定。"
+        )
+
     messages_for_model: list[dict[str, str]] = [{"role": "system", "content": system}]
     for m in history[-30:]:
         if m.role in ("user", "assistant"):
-            messages_for_model.append({"role": m.role, "content": m.content[:4000]})
+            text = m.content[:4000]
+            if is_project and session_id:
+                origin = str((m.metadata_json or {}).get("session_id") or "")
+                if origin and origin != session_id:
+                    text = f"（来自会话「{session_names.get(origin, '其他会话')}」）{text}"
+            messages_for_model.append({"role": m.role, "content": text})
 
     client = get_deepseek_client()
     # 直接走 chat.completions，保留多轮
@@ -466,11 +501,14 @@ async def chat(
         if retried and not _looks_like_inbox_refusal(retried):
             reply = retried
 
+    asst_meta: dict[str, Any] = {"model": client.model, "provider": "deepseek"}
+    if session_id:
+        asst_meta["session_id"] = session_id
     asst = ChatMessageRow(
         goal_id=goal.id,
         role="assistant",
         content=reply,
-        metadata_json={"model": client.model, "provider": "deepseek"},
+        metadata_json=asst_meta,
     )
     session.add(asst)
     session.add(

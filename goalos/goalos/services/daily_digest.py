@@ -1,4 +1,4 @@
-"""每日总结：两三句写进收件箱。开关在用户 preferences.daily_summary。"""
+"""每日小结：两三句写进收件箱。开关在用户 preferences.daily_summary。"""
 
 from __future__ import annotations
 
@@ -42,10 +42,14 @@ async def tick_daily_digests(session: AsyncSession, *, now: datetime | None = No
         claim = f"goalos:digest:{user.id}:{day_key}"
         if not redis_queue.claim_once(claim, 60 * 60 * 36):
             continue
-        title = f"每日总结_{moment.year}.{moment.month}.{moment.day}"
+        title = f"每日小结_{moment.year}.{moment.month}.{moment.day}"
+        legacy = f"每日总结_{moment.year}.{moment.month}.{moment.day}"
         existing = (
             await session.execute(
-                select(LifeResultRow).where(LifeResultRow.user_id == user.id, LifeResultRow.title == title)
+                select(LifeResultRow).where(
+                    LifeResultRow.user_id == user.id,
+                    LifeResultRow.title.in_((title, legacy)),
+                )
             )
         ).scalar_one_or_none()
         if existing:

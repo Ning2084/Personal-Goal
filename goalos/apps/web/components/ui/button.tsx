@@ -8,13 +8,13 @@ function cn(...inputs: Array<string | undefined | false | null>) {
 }
 
 export const buttonVariants = cva(
-  "inline-flex items-center justify-center rounded-md text-sm font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-moss/20 active:translate-y-px disabled:opacity-45",
+  "inline-flex items-center justify-center rounded-lg text-sm font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/20 active:translate-y-px disabled:opacity-45",
   {
     variants: {
       variant: {
-        default: "bg-moss text-white hover:bg-fern",
-        outline: "border border-line bg-sheet text-ink hover:bg-white",
-        amber: "border border-transparent bg-transparent text-faint hover:bg-[#F8E8E6] hover:text-danger",
+        default: "bg-ink text-white hover:bg-black",
+        outline: "border border-line bg-white text-ink hover:bg-[#F7F7F8]",
+        amber: "border border-transparent bg-transparent text-[#D4552B] hover:bg-[#FFF1EA]",
       },
       size: {
         default: "h-9 px-3.5 py-2",

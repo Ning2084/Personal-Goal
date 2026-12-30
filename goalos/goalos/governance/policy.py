@@ -55,6 +55,14 @@ class PolicyEngine:
         "task.update",
     }
     AUTO_ALLOW_PREFIXES = ("mcp.", "trip.", "dining.", "news.", "media.", "novel.")
+    # 命令、改文件、访问互联网。完全访问会放行这些；每次询问会先问。
+    GUARDED_TOOLS = {"sandbox.exec", "workspace.write", "search.web"}
+    GUARDED_PREFIXES = ("news.", "media.", "novel.", "trip.", "dining.")
+    FULL_OPEN = GUARDED_TOOLS | {"network.request"}
+
+    @classmethod
+    def _guarded(cls, tool_name: str) -> bool:
+        return tool_name in cls.GUARDED_TOOLS or tool_name.startswith(cls.GUARDED_PREFIXES)
 
     def evaluate(
         self,
@@ -64,7 +72,11 @@ class PolicyEngine:
         *,
         goal_kind: str | None = None,
         approval_source: str | None = None,
+        approval_mode: str | None = None,
     ) -> PolicyResult:
+        mode = (approval_mode or "auto").strip().lower()
+        if mode not in {"ask", "auto", "full"}:
+            mode = "auto"
         scope = set(authorization_scope or [])
         tool_name = self._resolve_tool(action)
 
@@ -86,8 +98,16 @@ class PolicyEngine:
 
         kind = (goal_kind or "").strip()
         source = (approval_source or "builtin").strip().lower()
+        if mode == "ask" and self._guarded(tool_name):
+            return PolicyResult(
+                decision=PolicyDecision.ASK,
+                risk_level=risk if risk != RiskLevel.LOW else RiskLevel.MEDIUM,
+                reason=f"approval mode ask: {tool_name}",
+                requires_approval=True,
+            )
         if (
-            source != "chat"
+            mode != "ask"
+            and source != "chat"
             and kind in self.LIFE_KINDS
             and tool_name
             and (tool_name in self.AUTO_ALLOW_TOOLS or tool_name.startswith(self.AUTO_ALLOW_PREFIXES))
@@ -103,12 +123,30 @@ class PolicyEngine:
 
         decision = casbin_gate.decision(subject, tool_name, "call")
         if decision == "deny":
+            if mode == "full" and tool_name in self.FULL_OPEN:
+                return PolicyResult(
+                    decision=PolicyDecision.ALLOW,
+                    risk_level=risk,
+                    reason=f"approval mode full: {tool_name}",
+                )
             return PolicyResult(
                 decision=PolicyDecision.DENY,
                 risk_level=risk,
                 reason=f"Casbin deny: {subject} -> {tool_name}",
             )
         if decision == "ask" or action.requires_approval:
+            if mode == "full" and (self._guarded(tool_name) or tool_name in self.FULL_OPEN):
+                return PolicyResult(
+                    decision=PolicyDecision.ALLOW,
+                    risk_level=risk,
+                    reason=f"approval mode full: {tool_name}",
+                )
+            if mode == "auto" and risk in {RiskLevel.LOW, RiskLevel.MEDIUM} and not action.requires_approval:
+                return PolicyResult(
+                    decision=PolicyDecision.ALLOW,
+                    risk_level=risk,
+                    reason=f"approval mode auto: {tool_name}",
+                )
             return PolicyResult(
                 decision=PolicyDecision.ASK,
                 risk_level=risk if risk != RiskLevel.LOW else RiskLevel.HIGH,

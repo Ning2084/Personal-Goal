@@ -17,6 +17,7 @@ from goalos.db.models import (
     EvidenceRow,
     EventRow,
     GoalRow,
+    UserRow,
     MemoryRow,
     TaskRow,
     ToolCallRow,
@@ -55,12 +56,14 @@ class ToolGateway:
         *,
         goal_kind: str | None = None,
         approval_source: str | None = None,
+        approval_mode: str | None = None,
     ) -> PolicyResult:
         return self.policy.evaluate(
             action,
             authorization_scope,
             goal_kind=goal_kind,
             approval_source=approval_source,
+            approval_mode=approval_mode,
         )
 
     async def execute(
@@ -78,11 +81,17 @@ class ToolGateway:
 
         goal_row = await self.session.get(GoalRow, goal_id)
         goal_kind = getattr(goal_row, "kind", None) if goal_row else None
+        approval_mode = "ask"
+        if goal_row is not None:
+            owner = await self.session.get(UserRow, goal_row.user_id)
+            prefs = owner.preferences if owner and isinstance(owner.preferences, dict) else {}
+            approval_mode = str(prefs.get("approval_mode") or "ask")
         policy = self.check_policy(
             action,
             authorization_scope or [],
             goal_kind=goal_kind,
             approval_source=getattr(action, "approval_source", None),
+            approval_mode=approval_mode,
         )
         if policy.decision == PolicyDecision.DENY:
             self.session.add(

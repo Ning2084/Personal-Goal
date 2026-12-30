@@ -3,22 +3,22 @@
 @tailwind utilities;
 
 :root {
-  --bg-canvas: #f4f1ea;
-  --bg-sidebar: #ece8df;
-  --bg-surface: #fcfbf8;
-  --bg-form: #efece4;
-  --border-subtle: #e2ddd2;
-  --border-strong: #c9c2b3;
-  --text-primary: #1f1e1a;
-  --text-secondary: #666259;
-  --text-faint: #969084;
-  --accent-primary: #1f4e3d;
-  --accent-hover: #173b2e;
-  --status-run: #2f7d57;
-  --status-run-bg: #e7f2ec;
-  --mark-clay: #c25934;
-  --mark-clay-bg: #f3e2db;
-  --danger: #b9382c;
+  --bg-canvas: #f7f7f8;
+  --bg-sidebar: #f3f3f4;
+  --bg-surface: #ffffff;
+  --bg-form: #f3f3f4;
+  --border-subtle: #e6e6e8;
+  --border-strong: #d4d4d6;
+  --text-primary: #1c1c1c;
+  --text-secondary: #5c5c5c;
+  --text-faint: #6e6e6e;
+  --accent-primary: #1c1c1c;
+  --accent-hover: #000000;
+  --status-run: #1f6b4a;
+  --status-run-bg: #e7f5ee;
+  --mark-clay: #d4552b;
+  --mark-clay-bg: #fff1ea;
+  --danger: #c2412d;
 }
 
 body {
@@ -33,8 +33,18 @@ body {
   outline-offset: 2px;
 }
 
+textarea:focus,
+textarea:focus-visible {
+  outline: none;
+}
+
+input,
+textarea {
+  caret-color: #1c1c1c;
+}
+
 * {
-  scrollbar-color: #c9c2b3 transparent;
+  scrollbar-color: #d4d4d6 transparent;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -48,8 +58,14 @@ body {
 }
 
 ::selection {
-  background: #e7f2ec;
+  background: #e7eefc;
   color: var(--text-primary);
+}
+
+/* 会话记录可复制，但点击时不出现文本光标；输入框不在此区域内 */
+.chat-log {
+  cursor: default;
+  caret-color: transparent;
 }
 
 .page-title {
@@ -66,7 +82,7 @@ body {
 }
 
 .field {
-  @apply h-11 rounded-md border border-line bg-white px-3 text-sm text-ink outline-none transition placeholder:text-faint focus:border-[#1F4E3D] focus:ring-2 focus:ring-[#1F4E3D]/[0.12];
+  @apply h-11 rounded-md border border-line bg-white px-3 text-sm text-ink outline-none transition placeholder:text-faint focus:border-[#1C1C1C] focus:ring-2 focus:ring-[#1C1C1C]/10;
 }
 
 .choice {
@@ -284,12 +300,12 @@ body {
   height: 3.25rem;
   width: 100%;
   border-radius: 6px;
-  border: 1px solid #e2ddd2;
+  border: 1px solid #e6e6e8;
   background: #fff;
   padding: 0 1rem;
   font-size: 15px;
   line-height: 1.4;
-  color: #1f1e1a;
+  color: #1c1c1c;
   outline: none;
   transition:
     border-color 160ms ease,
@@ -297,12 +313,12 @@ body {
 }
 
 .auth-field::placeholder {
-  color: #666259;
+  color: #6e6e6e;
 }
 
 .auth-field:focus {
-  border-color: #1f4e3d;
-  box-shadow: 0 0 0 2px rgba(31, 78, 61, 0.12);
+  border-color: #1c1c1c;
+  box-shadow: 0 0 0 2px rgba(28, 28, 28, 0.08);
 }
 
 .auth-trim {
