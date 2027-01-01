@@ -213,3 +213,39 @@ class SandboxManager:
                 return {"exit_code": 124, "stdout": "", "stderr": f"docker timeout after {timeout_seconds}s"}
 
         return await asyncio.to_thread(_run)
+
+    async def place_text(self, sandbox_id: str, relative: str, content: str, timeout_seconds: int = 60) -> SandboxResult:
+        """在沙箱里把文本写入工作区。宿主机只放暂存文件，落盘由沙箱进程完成。"""
+        session = self.sessions.get(sandbox_id)
+        if not session:
+            raise SandboxBackendError(f"sandbox 不存在: {sandbox_id}")
+        rel = relative.replace("\\", "/").lstrip("/")
+        if not rel or ".." in rel.split("/"):
+            raise SandboxBackendError("非法沙箱路径")
+        token = uuid4().hex
+        incoming = session.workdir / ".incoming"
+        incoming.mkdir(parents=True, exist_ok=True)
+        (incoming / token).write_text(content, encoding="utf-8")
+        if self.backend == "subprocess":
+            dst = session.workdir.joinpath(*rel.split("/"))
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text((incoming / token).read_text(encoding="utf-8"), encoding="utf-8")
+            (incoming / token).unlink(missing_ok=True)
+            return SandboxResult(
+                sandbox_id=sandbox_id,
+                command=f"write {rel}",
+                exit_code=0,
+                stdout="",
+                stderr="",
+                duration_ms=0,
+                backend=self.backend,
+            )
+        command = (
+                "python -c \"import pathlib; "
+                f"src=pathlib.Path('/workspace/.incoming/{token}'); "
+                f"dst=pathlib.Path('/workspace/{rel}'); "
+                "dst.parent.mkdir(parents=True, exist_ok=True); "
+                "dst.write_text(src.read_text(encoding='utf-8'), encoding='utf-8'); "
+                "src.unlink()\""
+            )
+        return await self.exec(sandbox_id, command, timeout_seconds=timeout_seconds)

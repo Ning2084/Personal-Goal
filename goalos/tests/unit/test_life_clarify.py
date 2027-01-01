@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 from goalos.life_goals.clarify import (
+    absorb_stated,
     apply_confirmed,
     clear_satisfied_questions,
     field_already_answered,
@@ -9,6 +10,7 @@ from goalos.life_goals.clarify import (
     recommend_for,
     reply_uses_confirmed,
 )
+from goalos.life_goals.interrupts import fallback_interrupts, kind_parameter_interrupts
 from goalos.schemas.enums import GoalStatus
 
 
@@ -73,6 +75,77 @@ def test_clear_stuck_waiting_user_when_location_present():
     assert clear_satisfied_questions(goal) is True
     assert goal.clarifying_questions == []
     assert goal.status == GoalStatus.DRAFT.value
+
+
+def test_written_weeks_are_not_asked_again():
+    text = "创建8周学习agent开发目标"
+    missing = missing_clarifications(("goal_text", "week_count"), description=text, prefs={})
+    assert missing == []
+    prefs = absorb_stated(text, {})
+    assert prefs["week_count"] == 8
+    gaps = fallback_interrupts(text, prefs)
+    assert [item["key"] for item in gaps] == ["language"]
+    assert [opt["value"] for opt in gaps[0]["options"]] == ["Python", "Java"]
+
+
+def test_agent_goal_without_weeks_asks_period_and_language_together():
+    gaps = fallback_interrupts("创建一个agent开发项目", {"goal_text": "创建一个agent开发项目"})
+    assert [item["key"] for item in gaps] == ["week_count", "language"]
+
+
+def test_news_chip_asks_parameters_instead_of_using_defaults():
+    gaps = kind_parameter_interrupts("news_brief", "帮我做一期新闻报道", {})
+    assert [item["key"] for item in gaps] == ["topics", "region", "content_language", "cadence"]
+    assert all(not opt["recommended"] for item in gaps for opt in item["options"])
+
+
+def test_news_skips_parameters_already_written():
+    gaps = kind_parameter_interrupts("news_brief", "每周关注股市，地域中国，中文", {})
+    assert [item["key"] for item in gaps] == []
+
+
+def test_media_chip_still_asks_type_and_cadence():
+    gaps = kind_parameter_interrupts("media_reco", "帮我推荐影视", {})
+    assert [item["key"] for item in gaps] == ["media_types", "genres", "cadence"]
+
+
+def test_dining_skips_party_and_meal_when_written():
+    gaps = kind_parameter_interrupts("dining_reco", "公司附近 2人 午饭", {})
+    assert [item["key"] for item in gaps] == []
+
+
+def test_closing_plan_can_be_turned_off():
+    from goalos.life_goals.delivery import delivery_enabled, sync_schedule_flags
+
+    goal = SimpleNamespace(
+        kind="learn_tech",
+        life_config={"preferences": {"week_count": 8, "daily_focus": True}, "delivery": {"enabled": True, "summary": "按8周推进"}},
+    )
+    assert delivery_enabled(goal) is True
+    sync_schedule_flags(goal, False)
+    goal.life_config["delivery"] = {"enabled": False, "summary": "按8周推进"}
+    assert goal.life_config["preferences"]["daily_focus"] is False
+    assert delivery_enabled(goal) is False
+
+
+def test_news_closing_names_the_confirmed_plan():
+    from goalos.life_goals.delivery import plan_copy
+
+    goal = SimpleNamespace(
+        kind="news_brief",
+        title="新闻报道",
+        life_config={"preferences": {"region": "中国", "topics": "股市", "cadence": "weekly"}, "cadence": "weekly"},
+    )
+    copied = plan_copy(goal)
+    assert copied is not None
+    ask, summary = copied
+    assert "中国" in ask and "每周" in ask and "股市" in ask
+    assert "主动" in summary
+
+
+def test_habit_goal_does_not_ask_for_a_programming_language():
+    gaps = fallback_interrupts("8周每天阅读20页", {})
+    assert gaps == []
 
 
 def test_long_goal_without_weeks_still_asks_and_holds_generation():

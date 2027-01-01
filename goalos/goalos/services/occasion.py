@@ -15,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
+from goalos.life_goals.delivery import result_kind
 from goalos.db.models import GoalRow, LifeResultRow
 from goalos.services.life_results import inbox_summary_line
 from goalos.llm.deepseek import get_deepseek_client, require_deepseek_configured
@@ -118,12 +119,12 @@ def _reservations(data: dict[str, Any]) -> list[dict[str, str]]:
     return out[:12]
 
 
-async def save_occasion_plan(session: AsyncSession, goal: GoalRow) -> None:
+async def save_occasion_plan(session: AsyncSession, goal: GoalRow, *, commit: bool = True, client: Any = None) -> None:
     """覆盖写入任务上的一份方案，不投递收件箱。"""
     require_deepseek_configured()
     from goalos.life_goals.reco_pipeline import _format_body
 
-    client = get_deepseek_client()
+    client = client or get_deepseek_client()
     prefs = _prefs(goal)
     kind = goal.kind or ""
     if kind == "trip_plan":
@@ -133,18 +134,18 @@ async def save_occasion_plan(session: AsyncSession, goal: GoalRow) -> None:
             "另给 reservations 数组：行程里需要预约或抢票的景点，只写名称。"
             '每项 {"name":"景点名"}。'
             "正文里写给游客看的买票说明：点明微信公众号、微信小程序或手机 App 的名称，有多个就并列；"
-            "写清放票或可约的提前天数和具体钟点；写清儿童、学生、老人、现役军人、退役军人里实际有的优惠。"
-            "不要出现「规则」「参考规则」「尚无」「不清楚」。没有这类景点则 reservations 为空数组。不要编造余票。"
+            "按人数列出分项预算、每日通勤时间和雨天备选。缺少可靠信息时不要猜测放票时间、优惠和余票。"
+            "没有这类景点则 reservations 为空数组。"
         )
     else:
         extra = (
-            "这是一次性饭店推荐，不是周期报道，也不会再推下一期。\n"
+            "这是一次性饭店推荐，不是周期报道，无需讨论推送。\n"
             "sections 固定两轨：性价比、味道优先。味道优先人均不超过性价比的 3 倍。\n"
             "reservations 给空数组。"
         )
     system = (
         "只输出一个 JSON 对象，不要 Markdown 围栏。简体中文。\n"
-        "禁止「尚无」「不清楚」。价格写区间并标明参考。\n"
+        "直接给方案，不列偏好确认清单，不提问或讨论推送。不要编造门店、开放时间和折扣。价格注明参考区间，未核实的细节提示用户出发前复核。\n"
         f"{extra}\n"
         '{"summary":"一句话","reservations":[],"sections":[{"title":"","detail":"","items":[{"name":"","why":"","note":""}]}]}'
     )
@@ -157,6 +158,9 @@ async def save_occasion_plan(session: AsyncSession, goal: GoalRow) -> None:
     data = data if isinstance(data, dict) else {}
     summary, body = _format_body(data)
     cfg = dict(goal.life_config or {})
+    from goalos.services.task_document import sync_document
+
+    sync_document(cfg, goal.title, body)
     cfg["plan"] = {
         "summary": summary,
         "body": body,
@@ -166,7 +170,8 @@ async def save_occasion_plan(session: AsyncSession, goal: GoalRow) -> None:
     }
     goal.life_config = cfg
     flag_modified(goal, "life_config")
-    await session.commit()
+    if commit:
+        await session.commit()
 
 
 def weather_phrase(code: int | None) -> str:
@@ -614,7 +619,8 @@ async def tick_trip_reminders(session: AsyncSession) -> int:
     today_key = now.date().isoformat()
     sent = 0
     for goal in goals:
-        if not reminders_enabled(goal):
+        from goalos.life_goals.delivery import delivery_enabled
+        if not delivery_enabled(goal) or not reminders_enabled(goal) or goal.status != "ACTIVE":
             continue
         prefs = _prefs(goal)
         depart = parse_hour_stamp(prefs.get("depart_at"))
@@ -672,7 +678,7 @@ async def tick_trip_reminders(session: AsyncSession) -> int:
                 LifeResultRow(
                     user_id=goal.user_id,
                     goal_id=goal.id,
-                    kind="trip_plan",
+                    kind=result_kind(goal),
                     title=title,
                     summary=summary,
                     body=body,
@@ -709,9 +715,14 @@ async def tick_lunch_reminders(session: AsyncSession, *, now: datetime | None = 
     for goal in goals:
         from goalos.services.cadence import resolve_cadence
 
-        if resolve_cadence(goal) != "weekday_lunch":
+        from goalos.life_goals.delivery import delivery_enabled
+
+        if resolve_cadence(goal) != "weekday_lunch" or not delivery_enabled(goal):
             continue
-        title = f"午餐提醒_{moment.year}.{moment.month}.{moment.day}"
+        meal = str(_prefs(goal).get("meal_slot") or "午餐")
+        if moment.hour < (16 if "晚" in meal else 10):
+            continue
+        title = f"{meal}提醒_{moment.year}.{moment.month}.{moment.day}"
         existing = (
             await session.execute(
                 select(LifeResultRow).where(LifeResultRow.goal_id == goal.id, LifeResultRow.title == title)
@@ -719,23 +730,15 @@ async def tick_lunch_reminders(session: AsyncSession, *, now: datetime | None = 
         ).scalar_one_or_none()
         if existing:
             continue
-        latest = (
-            await session.execute(
-                select(LifeResultRow)
-                .where(LifeResultRow.goal_id == goal.id, LifeResultRow.kind == "dining_reco")
-                .order_by(LifeResultRow.created_at.desc())
-            )
-        ).scalars().first()
-        body = (
-            f"今天的午饭可以看这份推荐：{latest.summary}"
-            if latest and latest.summary
-            else "今天还没有饭馆推荐。打开这个任务，生成一份再出门。"
-        )
+        plan = (goal.life_config or {}).get("plan") or {}
+        if not plan.get("body"):
+            continue
+        body = f"今天的{meal}建议\n\n{plan['body']}"
         session.add(
             LifeResultRow(
                 user_id=goal.user_id,
                 goal_id=goal.id,
-                kind="dining_reco",
+                kind=result_kind(goal),
                 title=title,
                 summary=inbox_summary_line(body),
                 body=body,

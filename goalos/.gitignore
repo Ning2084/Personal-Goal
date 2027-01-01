@@ -29,6 +29,7 @@ logs/
 # Node / Next.js
 apps/web/node_modules/
 apps/web/.next/
+apps/web/.next-preview/
 apps/web/out/
 apps/web/.turbo/
 npm-debug.log*

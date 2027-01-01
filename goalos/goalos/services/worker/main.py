@@ -59,13 +59,20 @@ async def tick_due_life_produces(session) -> int:
         await session.execute(select(GoalRow).where(GoalRow.status == GoalStatus.ACTIVE.value))
     ).scalars().all()
     n = 0
-    for goal in goals:
+    for gid in [g.id for g in goals]:
+        goal = await session.get(GoalRow, gid)
+        if not goal:
+            continue
         cfg = dict(goal.life_config or {})
         cfg, cleared = clear_stale_produce_job(cfg)
         if cleared:
             goal.life_config = cfg
             flag_modified(goal, "life_config")
             await session.commit()
+        from goalos.life_goals.delivery import delivery_enabled
+
+        if not delivery_enabled(goal):
+            continue
         if not is_period_due(goal):
             continue
         if is_produce_job_running(cfg):
@@ -83,7 +90,7 @@ async def tick_due_life_produces(session) -> int:
         flag_modified(goal, "life_config")
         await session.commit()
         try:
-            rows = await produce_due_catchup(session, goal, goal.user_id)
+            rows = await asyncio.wait_for(produce_due_catchup(session, goal, goal.user_id), 240)
             goal = (await session.execute(select(GoalRow).where(GoalRow.id == goal.id))).scalar_one()
             cfg = dict(goal.life_config or {})
             cfg["produce_job"] = {
@@ -104,15 +111,17 @@ async def tick_due_life_produces(session) -> int:
                 len(rows),
             )
         except Exception as exc:  # noqa: BLE001
-            log.exception("cadence produce failed goal=%s: %s", goal.id, exc)
-            goal = (await session.execute(select(GoalRow).where(GoalRow.id == goal.id))).scalar_one_or_none()
+            from goalos.observability.execution import public_error
+            log.exception("cadence produce failed goal=%s", gid)
+            await session.rollback()
+            goal = await session.get(GoalRow, gid)
             if goal:
                 cfg = dict(goal.life_config or {})
                 cfg["produce_job"] = {
                     "status": "failed",
                     "source": "schedule",
                     "finished_at": utcnow().isoformat(),
-                    "error": str(exc)[:500],
+                    "error": public_error(exc)[1],
                     "trigger": "worker_cadence",
                 }
                 goal.life_config = cfg
@@ -121,10 +130,38 @@ async def tick_due_life_produces(session) -> int:
     return n
 
 
+async def drain_task_streams(session) -> int:
+    """把重试流里的消息取出来，从上次 checkpoint 继续跑失败的目标。"""
+    from goalos.queue.redis_streams import STREAM_TASK_READY, STREAM_TASK_RETRY
+
+    resumed = 0
+    for stream in (STREAM_TASK_RETRY, STREAM_TASK_READY):
+        for msg in redis_queue.claim_tasks(stream, WORKER_ID):
+            goal_id = str(msg.get("goal_id") or "")
+            try:
+                goal = await session.get(GoalRow, goal_id) if goal_id else None
+                if goal and goal.status == GoalStatus.FAILED.value:
+                    goal.status = GoalStatus.ACTIVE.value
+                    await session.commit()
+                    log.info("resume goal %s from %s", goal_id, stream)
+                    await AgentRuntime(session).run_goal(goal.id)
+                    resumed += 1
+            except Exception:  # noqa: BLE001
+                log.exception("stream resume failed goal=%s", goal_id)
+                await session.rollback()
+            finally:
+                redis_queue.ack_task(stream, str(msg.get("id") or ""))
+    return resumed
+
+
 async def poll_once() -> None:
     redis_queue.heartbeat(WORKER_ID)
     async with SessionLocal() as session:
         await reclaim_expired_leases(session)
+        try:
+            await drain_task_streams(session)
+        except Exception:  # noqa: BLE001
+            log.exception("drain_task_streams failed")
         try:
             await tick_due_life_produces(session)
         except Exception:  # noqa: BLE001

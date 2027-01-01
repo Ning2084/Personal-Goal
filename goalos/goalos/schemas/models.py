@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -107,11 +107,18 @@ class TaskCreate(BaseModel):
     estimated_minutes: int | None = None
 
 
+class ChatAnswer(BaseModel):
+    question: str = Field(default="", max_length=200)
+    value: str = Field(default="", max_length=500)
+
+
 class ChatMessageCreate(BaseModel):
     content: str = Field(min_length=1, max_length=8000)
     session_id: str | None = None
     confirm: str | None = Field(default=None, max_length=500)
     confirm_question: str | None = Field(default=None, max_length=200)
+    marker: Literal["goal", "plan"] | None = None
+    answers: list[ChatAnswer] | None = None
 
 
 class ProjectCreate(BaseModel):
@@ -287,6 +294,7 @@ class EvidenceOut(BaseModel):
 
 
 class AgentAction(BaseModel):
+    tool_call_id: str | None = None
     action_type: ActionType | str
     reason: str
     task_id: str | None = None
@@ -330,6 +338,11 @@ class EventOut(BaseModel):
 
 
 class GoalParsed(BaseModel):
+    tool_name: str = ""
+    tool_call_id: str = ""
+    preferences: dict[str, Any] = Field(default_factory=dict)
+    facts: dict[str, Any] = Field(default_factory=dict)
+    items: list[Any] = Field(default_factory=list)
     title: str
     description: str
     deadline: str | None = None

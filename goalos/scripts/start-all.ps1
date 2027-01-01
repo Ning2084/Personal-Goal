@@ -21,14 +21,33 @@ if (-not (Test-Path (Join-Path $web "node_modules"))) {
   Pop-Location
 }
 
+function Read-GoalosEnv([string]$key, [string]$default) {
+  $envFile = Join-Path $root ".env"
+  if (Test-Path $envFile) {
+    foreach ($line in Get-Content $envFile) {
+      if ($line -match "^\s*$key=(.*)$") {
+        $value = $Matches[1].Trim().Trim('"').Trim("'")
+        if ($value) { return $value }
+      }
+    }
+  }
+  $fromProcess = [Environment]::GetEnvironmentVariable($key)
+  if ($fromProcess) { return $fromProcess }
+  return $default
+}
+
+$apiPort = Read-GoalosEnv "GOALOS_API_PORT" "8000"
+$webPort = Read-GoalosEnv "GOALOS_WEB_PORT" "3000"
+$env:GOALOS_API_PROXY = "http://127.0.0.1:$apiPort"
+
 Write-Host ""
-Write-Host "Frontend http://127.0.0.1:3000  (Ctrl+C stops all)"
-Write-Host "API      http://127.0.0.1:8000"
+Write-Host "Frontend http://127.0.0.1:$webPort  (Ctrl+C stops all)"
+Write-Host "API      http://127.0.0.1:$apiPort"
 Write-Host ""
 
 Push-Location $web
 try {
-  npm run dev
+  npx next dev --turbo -p $webPort
 } finally {
   Pop-Location
   Write-Host ""

@@ -9,8 +9,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
+from goalos.life_goals.delivery import result_kind
 from goalos.db.models import GoalRow, LifeResultRow
 from goalos.services.life_results import inbox_summary_line
+from goalos.services.task_document import sync_study
 from goalos.life_goals.learn_pipeline import (
     SH_TZ,
     daily_focus_enabled,
@@ -40,11 +42,12 @@ async def tick_learn_daily(session: AsyncSession, *, now: datetime | None = None
     ).scalars().all()
     sent = 0
     for goal in goals:
-        if goal.clarifying_questions:
+        from goalos.life_goals.delivery import delivery_enabled
+        if goal.clarifying_questions or not delivery_enabled(goal):
             continue
         cfg = dict(goal.life_config or {})
         study = roll_open_week(await ensure_study(goal, get_deepseek_client()), today)
-        cfg["study"] = study
+        sync_study(cfg, study)
         if plan_finished(study):
             goal.status = GoalStatus.COMPLETED.value
             goal.life_config = cfg
@@ -52,7 +55,7 @@ async def tick_learn_daily(session: AsyncSession, *, now: datetime | None = None
             await session.commit()
             continue
         prefs = (goal.life_config or {}).get("preferences") if isinstance(goal.life_config, dict) else {}
-        if not daily_focus_enabled(prefs if isinstance(prefs, dict) else {}):
+        if not daily_focus_enabled(prefs if isinstance(prefs, dict) else {}) or not delivery_enabled(goal):
             goal.life_config = cfg
             flag_modified(goal, "life_config")
             await session.commit()
@@ -81,7 +84,7 @@ async def tick_learn_daily(session: AsyncSession, *, now: datetime | None = None
             LifeResultRow(
                 user_id=goal.user_id,
                 goal_id=goal.id,
-                kind="learn_tech",
+                kind=result_kind(goal),
                 title=title,
                 summary=inbox_summary_line(body.split("\n", 1)[0]),
                 body=body,

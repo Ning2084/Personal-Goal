@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import re
@@ -48,7 +49,8 @@ _POINT_SYSTEM = """你是 GoalOS 的长期目标带教。根据手写目标、�
 - 禁止空泛句子，例如「学习基础」「了解概念」「继续练习」「掌握核心」「深入理解」。
 - acceptance 用一句话写本周可核对的结果，不超过 60 个字。
 - sources 只能填写检索摘录里出现过的 http 链接；摘录没有就给空数组。不要编造链接。
-- 检索摘录里的文档名、接口、章节、工具和步骤要写进对应周；摘录为空时按该主题的公开常识写，仍然要具体。"""
+- 有摘录时只引用能支持该周任务的原文。优先使用其中明确出现的工具、章节、命令和方法。不要补写未提及的版本、接口参数或来源观点。
+- 自拟的练习数据、任务数量和时间安排是建议，用“练习”或“建议”标明，不能归为来源结论。摘录为空时不引用资料。"""
 
 
 def _prefs(goal: GoalRow) -> dict[str, Any]:
@@ -82,6 +84,8 @@ def phrase_for_goal(text: str) -> tuple[str, str]:
             unit = "kg"
         return "减肥", f"减肥{found.group(1)}{unit}"
     life = any(word in raw for word in ("早睡", "阅读", "跑步", "习惯", "喝水", "冥想", "戒烟"))
+    raw = re.sub(r"^(?:请)?(?:帮我|给我|我想要?|我要)?(?:制定|规划|做|设计)?(?:一[份个套])?", "", raw)
+    raw = re.sub(r"(?:的)?(?:学习)?(?:计划|路线图|方案)[。！!]*$", "", raw)
     name = re.sub(r"^学(习)?(一门)?(技术)?", "", raw).strip("，,。")
     if life:
         return "生活", (name or raw or "生活习惯")[:12]
@@ -184,7 +188,8 @@ def _unwrap_ddg(href: str) -> str:
     url = unquote(target) if target else raw
     if not url.startswith("http"):
         return ""
-    return url.split("#", 1)[0][:300]
+    url = url.split("#", 1)[0]
+    return url if len(url) <= 300 else ""
 
 
 _PAGE_NOISE = re.compile(r"(?is)<(script|style|noscript|svg|iframe)[^>]*>.*?</\1>")
@@ -212,7 +217,9 @@ def evidence_queries(theme: str, subject: str) -> tuple[str, ...]:
 
 
 def _readable_excerpt(page: str, limit: int = 520) -> str:
-    text = _plain(_PAGE_NOISE.sub(" ", page or ""))
+    page = _PAGE_NOISE.sub(" ", page or "")
+    main = re.search(r"(?is)<(main|article)\b[^>]*>(.*?)</\1>", page)
+    text = _plain(re.sub(r"(?is)<(nav|header|footer|aside)\b[^>]*>.*?</\1>", " ", main[2] if main else page))
     if len(text) < 80:
         return ""
     return text[:limit]
@@ -261,39 +268,56 @@ async def _page_excerpt(url: str, client: httpx.AsyncClient) -> str:
         return ""
 
 
-async def gather_plan_evidence(theme: str, subject: str) -> str:
+async def gather_plan_evidence_local(theme: str, subject: str) -> str:
     """检索公开资料并读开关键页面，给每周要求提供依据。失败时返回空串，不编造链接。"""
     seen: set[str] = set()
     rows: list[dict[str, str]] = []
-    async with httpx.AsyncClient(timeout=12, follow_redirects=True) as client:
-        for query in evidence_queries(theme, subject):
-            for row in await _search_snippets(query, client):
-                key = row["url"] or row["title"]
-                if not key or key in seen:
-                    continue
-                seen.add(key)
-                rows.append(row)
-                if len(rows) >= 6:
-                    break
-            if len(rows) >= 6:
-                break
-        fetched = 0
-        for row in rows:
-            if fetched >= 4 or not row["url"]:
-                continue
-            excerpt = await _page_excerpt(row["url"], client)
-            if excerpt:
-                row["excerpt"] = excerpt
-                fetched += 1
-    lines: list[str] = []
+    async with httpx.AsyncClient(timeout=4, follow_redirects=True) as client:
+        async def search(query):
+            try:
+                async with asyncio.timeout(4):
+                    return await _search_snippets(query, client)
+            except TimeoutError:
+                return []
+
+        async def read_page(url):
+            try:
+                async with asyncio.timeout(2.5):
+                    return await _page_excerpt(url, client)
+            except TimeoutError:
+                return ""
+
+        results = await asyncio.gather(*(search(q) for q in evidence_queries(theme, subject)))
+        # Interleave sources for fundamentals, practical steps and project work.
+        for index in range(max(map(len, results), default=0)):
+            for group in results:
+                if index < len(group):
+                    row = group[index]
+                    key = row["url"] or row["title"]
+                    if key and key not in seen:
+                        seen.add(key)
+                        rows.append(row)
+        pages = [r for r in rows if r["url"]][:5]
+        excerpts = await asyncio.gather(*(read_page(r["url"]) for r in pages))
+        for row, excerpt in zip(pages, excerpts):
+            row["excerpt"] = excerpt
+    lines = []
     for row in rows:
-        bits = [row["title"], row["snippet"], row.get("excerpt") or ""]
-        if row["url"]:
-            bits.append(row["url"])
-        line = " ".join(bit for bit in bits if bit)
-        if line:
-            lines.append(line[:900])
-    return "\n".join(lines)
+        # Keep the complete URL in both the generation context and the evaluation pool.
+        lead = " ".join((row["title"], row["url"], row["snippet"][:210]))
+        lines.append((lead + " " + row.get("excerpt", "")).strip()[:900])
+    from goalos.observability.quality import record_context
+    record_context(subject, lines)
+    return "\n".join(lines[:5])
+
+
+async def gather_plan_evidence(theme: str, subject: str) -> str:
+    from goalos.life_goals.tool_bridge import learn_evidence
+
+    via = await learn_evidence(theme, subject)
+    if via is not None:
+        return via
+    return await gather_plan_evidence_local(theme, subject)
 
 
 def _clean_line(text: str, limit: int) -> str:
@@ -304,9 +328,13 @@ def _requirements_of(raw: Any) -> list[str]:
     items: list[str] = []
     if isinstance(raw, str):
         raw = [raw]
+    elif isinstance(raw, dict):
+        raw = [raw.get("text") or raw.get("requirement") or raw.get("step") or raw.get("content") or ""]
     if not isinstance(raw, list):
         return items
     for item in raw:
+        if isinstance(item, dict):
+            item = item.get("text") or item.get("requirement") or item.get("step") or item.get("content") or ""
         line = _clean_line(item if isinstance(item, str) else "", 180)
         if line and line not in items:
             items.append(line)
@@ -331,8 +359,8 @@ def _sources_of(raw: Any, evidence: str) -> list[str]:
     kept: list[str] = []
     for item in raw:
         url = str(item or "").strip()
-        if url.startswith("http") and url in evidence and url not in kept:
-            kept.append(url[:300])
+        if url.startswith(("https://", "http://")) and url in evidence.split() and url not in kept:
+            kept.append(url)
     return kept[:4]
 
 
@@ -359,8 +387,12 @@ def normalize_week_specs(data: dict[str, Any], count: int, evidence: str = "") -
                 continue
             title = _clean_line(item.get("title") or item.get("point") or "", 22)
             title = re.sub(r"^第\s*\d+\s*周[：:\s]*", "", title).strip()
-            requirements = _requirements_of(item.get("requirement") or item.get("requirements") or item.get("tasks"))
+            requirements = _requirements_of(
+                item.get("requirement") or item.get("requirements") or item.get("tasks") or item.get("task") or item.get("content")
+            )
             acceptance = _clean_line(item.get("acceptance") or item.get("deliverable") or "", 80)
+            if not requirements and acceptance:
+                requirements = [acceptance]
             if not title or not requirements or title in {row["title"] for row in specs}:
                 continue
             if not acceptance:
@@ -434,17 +466,35 @@ async def propose_week_specs(goal: GoalRow, client: Any) -> list[dict[str, Any]]
     count = week_count_of(prefs)
     tech = subject_of(prefs, str(goal.title or "")) or "这件事"
     theme = goal_theme(prefs)
-    evidence = await gather_plan_evidence(theme, tech)
-    data = await client.complete_json(
-        _POINT_SYSTEM,
-        (
-            f"目标类型：{theme}\n目标：{tech}\n周数：{count}\n"
-            f"检索摘录：\n{evidence or '（这次没有检索到摘录）'}"
-        ),
-        temperature=0.2,
-        max_tokens=min(8192, max(4096, count * 700)),
+    from goalos.observability.execution import operation
+
+    with operation("learning.search", "检索学习资料并阅读原文", kind="retriever") as result:
+        try:
+            async with asyncio.timeout(8):
+                evidence = await gather_plan_evidence(theme, f"{tech} {prefs.get('language') or ''}".strip())
+        except TimeoutError:
+            evidence = ""
+        result["summary"] = f"引用 {len(evidence.splitlines())} 条摘录" if evidence else "没有可用摘录，按通用知识规划"
+    lang = str(prefs.get("language") or "").strip() or "未指定"
+    prompt = (
+        f"目标类型：{theme}\n目标：{tech}\n周数：{count}\n主要语言：{lang}\n"
+        f"已确认条件：{prefs}。根据当前水平、时间与验收目标安排，不要改变周期。\n"
+        f"检索摘录：\n{evidence or '（这次没有检索到摘录）'}"
     )
-    return normalize_week_specs(data if isinstance(data, dict) else {}, count, evidence)
+    last: Exception | None = None
+    for _ in range(2):
+        try:
+            data = await client.complete_json(
+                _POINT_SYSTEM,
+                prompt,
+                temperature=0.2,
+                max_tokens=min(16384, max(4096, count * 650)),
+                model=client.model,
+            )
+            return normalize_week_specs(data if isinstance(data, dict) else {}, count, evidence)
+        except ValueError as exc:
+            last = exc
+    raise last or ValueError(f"任务清单不足 {count} 周（得到 0）")
 
 
 async def propose_week_points(goal: GoalRow, client: Any) -> list[str]:
@@ -776,6 +826,9 @@ def format_checklist(study: dict[str, Any]) -> str:
                 break
         if requirement:
             lines.append(requirement)
+        if week.get("acceptance") and week["acceptance"] != requirement:
+            lines.append(f"验收 · {week['acceptance']}")
+        for url in week.get("sources") or []:
+            lines.append(url)
         lines.append("")
-    lines.append("只核对本周。提前核对后，后面各周从提交当天重新排开。")
     return "\n".join(lines).strip()

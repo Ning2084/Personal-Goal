@@ -53,6 +53,29 @@ class WorkspaceService:
         self._track(goal_id, relative, digest, source)
         return {"path": relative, "sha256": digest, "bytes": len(content.encode("utf-8")), "source": source}
 
+    async def write_isolated(self, goal_id: str, relative: str, content: str, source: str = "agent") -> dict[str, Any]:
+        """命令和文件落盘走 Sandbox。失败时在验收模式下抛出。"""
+        from goalos.sandbox.manager import SandboxManager
+
+        base = self.ensure(goal_id)
+        manager = SandboxManager()
+        session = manager.create(base)
+        result = await manager.place_text(session.id, relative, content)
+        if result.exit_code != 0:
+            raise RuntimeError(result.stderr or "沙箱写入失败")
+        path = self.resolve(goal_id, relative)
+        written = path.read_text(encoding="utf-8") if path.exists() else content
+        digest = hashlib.sha256(written.encode("utf-8")).hexdigest()
+        self._track(goal_id, relative, digest, source)
+        return {
+            "path": relative,
+            "sha256": digest,
+            "bytes": len(written.encode("utf-8")),
+            "source": source,
+            "sandbox_id": result.sandbox_id,
+            "backend": result.backend,
+        }
+
     def read(self, goal_id: str, relative: str) -> dict[str, Any]:
         path = self.resolve(goal_id, relative)
         if not path.exists():

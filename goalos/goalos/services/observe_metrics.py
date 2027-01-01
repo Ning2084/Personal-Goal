@@ -9,6 +9,7 @@ from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from goalos.config import settings
 from goalos.db.models import (
@@ -110,7 +111,7 @@ def _queue_backlog() -> int | None:
 
 async def collect_metrics(session: AsyncSession, user_id: str) -> dict[str, Any]:
     started = time.perf_counter()
-    goals = (await session.execute(select(GoalRow).where(GoalRow.user_id == user_id))).scalars().all()
+    goals = (await session.execute(select(GoalRow).options(load_only(GoalRow.id, GoalRow.title, GoalRow.status, GoalRow.tokens_used)).where(GoalRow.user_id == user_id))).scalars().all()
     goal_ids = [g.id for g in goals]
     titles = {g.id: g.title for g in goals}
 
@@ -147,7 +148,7 @@ async def collect_metrics(session: AsyncSession, user_id: str) -> dict[str, Any]
             ).scalars().all()
         )
         memories = list(
-            (await session.execute(select(MemoryRow).where(MemoryRow.goal_id.in_(goal_ids)))).scalars().all()
+            (await session.execute(select(MemoryRow).options(load_only(MemoryRow.content)).where(MemoryRow.goal_id.in_(goal_ids)))).scalars().all()
         )
     query_ms = int((time.perf_counter() - started) * 1000)
 
@@ -180,6 +181,8 @@ async def collect_metrics(session: AsyncSession, user_id: str) -> dict[str, Any]
     token_sum = sum(int(g.tokens_used or 0) for g in goals)
     step_sum = sum(step_counts)
     replan_n = sum(1 for e in events if e.kind == "replan")
+    verifications = [e for e in events if e.kind == "publication_verification"]
+    verify_pass = sum(1 for e in verifications if (e.payload or {}).get("passed") is True)
     deny_n = sum(1 for e in events if e.kind == "policy_deny")
     idem_n = sum(1 for e in events if e.kind == "idempotent_hit")
 
@@ -268,7 +271,12 @@ async def collect_metrics(session: AsyncSession, user_id: str) -> dict[str, Any]
     put("工具选择准确率", _item("Agent", "工具选择准确率", available=False, detail="没有人工标注的正确工具，无法计算准确率"))
     put("任务重规划次数", _item("Agent", "任务重规划次数", available=True, value=str(replan_n), detail="事件 kind=replan"))
     put("无效行动比例", _item("Agent", "无效行动比例", available=False, detail="没有对每一步是否有效的判定记录"))
-    put("Verifier 通过率", _item("Agent", "Verifier 通过率", available=False, detail="生活任务出刊不经过 Verifier，验证结论也没有单独落表"))
+    put("Verifier 通过率", _item(
+        "Agent", "Verifier 通过率",
+        available=bool(verifications),
+        value=_pct(verify_pass, len(verifications)) if verifications else None,
+        detail=f"出刊核验 {verify_pass}/{len(verifications)}",
+    ))
 
     ok_rate = _pct(tool_ok, len(tools))
     err_rate = _pct(tool_err, len(tools))
@@ -334,6 +342,33 @@ async def collect_metrics(session: AsyncSession, user_id: str) -> dict[str, Any]
     put("Sandbox 启动时间", _item("系统", "Sandbox 启动时间", available=False, detail="沙箱启动没有单独计时"))
     put("Sandbox 资源使用量", _item("系统", "Sandbox 资源使用量", available=False, detail="没有采集容器 CPU 或内存"))
 
+    trace_rows = [e for e in events if e.kind == "request_trace"]
+    samples = [e.payload for e in trace_rows]
+    quality = []
+    for group, key, label, detail in (
+        ("RAG 检索", "hit", "Top-K 命中率", "前 K 条至少有一条相关的请求比例"),
+        ("RAG 检索", "recall", "召回率", "命中数 / 候选池相关数，排除无相关项请求"),
+        ("RAG 检索", "precision", "精确率", "相关数 / 实际返回条数"),
+        ("RAG 检索", "mrr", "平均倒数排名 MRR", "首条相关结果的排名倒数，未命中记 0"),
+        ("RAG 生成", "faithfulness", "忠实度", "有上下文依据的陈述占比"),
+        ("RAG 生成", "relevance", "答案相关性", "回答与问题的匹配度"),
+        ("RAG 生成", "context_accuracy", "上下文准确度", "准确且支持答案的上下文比例"),
+        ("Agent", "correct", "工具调用准确率", "实际工具符合子任务指定工具的比例"),
+        ("Agent", "success", "任务执行成功率", "已成功或失败的子任务，暂无子任务时按对话生成结果"),
+        ("Agent", "ttft", "首 Token 延迟 TTFT", "流式请求至首段可见正文，含生成前等待"),
+        ("Agent", "cpu", "资源利用率", "请求期间 API 进程 CPU 时间 / 全部逻辑核可用时间"),
+    ):
+        values = [p["scores"][key] for p in samples if key in (p.get("scores") or {})]
+        if key == "correct":
+            values = [int(e.payload["correct"]) for e in events if e.kind == "tool_eval"]
+        if key == "success":
+            values = [int(t.status == "SUCCEEDED") for t in tasks if t.status in {"SUCCEEDED", "FAILED"}]
+            if not values:
+                values = [int(p["status"] == "ok") for p in samples if p["status"] in {"ok", "failed", "limited"}]
+        if key in {"ttft", "cpu"}:
+            values = [p[key] for p in samples if p.get(key) is not None]
+        avg = sum(values) / len(values) if values else None
+        quality.append(dict(group=group, label=label, detail=detail, value=avg, n=len(values), key=key))
     metrics = [by_label[label] for _group, label in METRIC_SPECS]
 
     return {
@@ -342,6 +377,11 @@ async def collect_metrics(session: AsyncSession, user_id: str) -> dict[str, Any]
             "host": settings.langfuse_host,
         },
         "metrics": metrics,
+        "quality": quality,
+        "requests": [{"goal": titles[e.goal_id], "at": e.created_at.isoformat(), **e.payload} for e in trace_rows[:60]]
+        + [{"trace_id": r.checkpoint["trace_id"], "goal": titles[r.goal_id], "at": r.created_at.isoformat(),
+            "status": r.status, "stages": [{"name": str(step.get("action") or "Agent")} for step in r.steps if isinstance(step, dict)]}
+           for r in runs if (r.checkpoint or {}).get("trace_id")],
         "agent_runs": [
             {
                 "id": r.id,
@@ -367,53 +407,96 @@ async def collect_metrics(session: AsyncSession, user_id: str) -> dict[str, Any]
             }
             for t in tools[:20]
         ],
-        "series": await _line_series(runs, tools),
+        "series": [],
+        "headline": {"title": "本地请求与运行", "source": "local", "points": _day_counts([r.created_at.isoformat() for r in [*trace_rows, *runs]])},
+        "radar": _radar(by_label),
+        "bars": _bars(by_label),
     }
 
 
-async def _langfuse_latency() -> list[dict[str, Any]]:
-    if not settings.langfuse_enabled or not settings.langfuse_public_key or not settings.langfuse_secret_key:
-        return []
+def _day_counts(stamps: list[str]) -> list[dict[str, Any]]:
+    counts: Counter[str] = Counter()
+    for stamp in stamps:
+        day = str(stamp)[:10]
+        if len(day) == 10:
+            counts[day] += 1
+    return [{"t": day, "v": float(counts[day])} for day in sorted(counts)][-14:]
+
+
+def _ratio_of(value: str | None) -> float | None:
+    if not value or value == "未采集":
+        return None
+    pct = value.replace("%", "").strip()
     try:
-        import httpx
-
-        async with httpx.AsyncClient(timeout=2.5) as client:
-            res = await client.get(
-                f"{settings.langfuse_host.rstrip('/')}/api/public/traces",
-                params={"limit": 30},
-                auth=(settings.langfuse_public_key, settings.langfuse_secret_key),
-            )
-        if res.status_code != 200:
-            return []
-        points: list[dict[str, Any]] = []
-        for row in res.json().get("data") or []:
-            stamp = row.get("timestamp") or row.get("createdAt")
-            latency = row.get("latency")
-            if not stamp or not isinstance(latency, (int, float)):
-                continue
-            points.append({"t": stamp, "v": latency * 1000 if latency < 100 else latency})
-        return list(reversed(points))[-24:]
-    except Exception:
-        return []
+        number = float(pct.split()[0])
+    except ValueError:
+        return None
+    if "%" in value or number > 1:
+        number = number / 100
+    if number < 0 or number > 1:
+        return None
+    return number
 
 
-async def _line_series(runs: list[RunRow], tools: list[ToolCallRow]) -> list[dict[str, Any]]:
-    latency = [
-        {"t": t.created_at.isoformat(), "v": float((t.result or {}).get("duration_ms"))}
-        for t in reversed(tools)
-        if t.created_at and isinstance((t.result or {}).get("duration_ms"), (int, float))
-    ][-24:]
-    steps = [
-        {"t": r.created_at.isoformat(), "v": float(len(r.steps or []))}
-        for r in reversed(runs)
-        if r.created_at
-    ][-24:]
-    series: list[dict[str, Any]] = []
-    langfuse = await _langfuse_latency()
-    if langfuse:
-        series.append({"name": "Langfuse 延迟", "source": "langfuse", "points": langfuse})
-    if latency:
-        series.append({"name": "工具延迟", "source": "local", "points": latency})
-    if steps:
-        series.append({"name": "运行步数", "source": "local", "points": steps})
-    return series
+def _radar(by_label: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """文档 26 章里当前库能算出来的比例，合成一张图。测不到的不放进去。"""
+    wanted = (
+        ("Goal 完成率", "完成率"),
+        ("Task 成功率", "成功率"),
+        ("工具成功率", "工具"),
+        ("工具错误率", "出错"),
+        ("阻塞比例", "阻塞"),
+        ("人工介入比例", "人工"),
+        ("自动完成比例", "自动"),
+        ("Verifier 通过率", "核验"),
+        ("Task 恢复成功率", "恢复"),
+        ("记忆命中率", "记忆"),
+        ("记忆重复率", "记忆重复"),
+    )
+    points = []
+    for label, short in wanted:
+        item = by_label.get(label) or {}
+        if not item.get("available"):
+            continue
+        ratio = _ratio_of(str(item.get("value") or ""))
+        if ratio is None:
+            continue
+        points.append({"label": short, "ratio": ratio})
+    return points
+
+
+def _number_of(value: str | None) -> float | None:
+    if not value or value == "未采集":
+        return None
+    try:
+        return float(str(value).replace("%", " ").replace(",", "").split()[0])
+    except ValueError:
+        return None
+
+
+def _bars(by_label: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """把能读出数字、但不是比例的评测项收成一张柱图。测不到的不占一行。"""
+    wanted = (
+        ("Agent Loop 平均步数", "步数"),
+        ("每步 Token 消耗", "Token"),
+        ("Task 平均重试次数", "重试"),
+        ("Task 平均完成时间", "耗时"),
+        ("任务重规划次数", "重规划"),
+        ("审批触发次数", "审批"),
+        ("策略拒绝次数", "拒绝"),
+        ("重复执行次数", "重复"),
+        ("幂等命中次数", "幂等"),
+        ("工具平均延迟", "延迟"),
+        ("PostgreSQL 查询延迟", "查询"),
+        ("Redis 队列积压", "队列"),
+    )
+    points = []
+    for label, short in wanted:
+        item = by_label.get(label) or {}
+        if not item.get("available"):
+            continue
+        number = _number_of(str(item.get("value") or ""))
+        if number is None:
+            continue
+        points.append({"label": short, "value": number})
+    return points

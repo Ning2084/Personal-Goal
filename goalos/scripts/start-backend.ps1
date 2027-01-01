@@ -9,6 +9,24 @@ Set-Location $root
 $logDir = Join-Path $root "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
+function Read-GoalosEnv([string]$key, [string]$default) {
+  $envFile = Join-Path $root ".env"
+  if (Test-Path $envFile) {
+    foreach ($line in Get-Content $envFile) {
+      if ($line -match "^\s*$key=(.*)$") {
+        $value = $Matches[1].Trim().Trim('"').Trim("'")
+        if ($value) { return $value }
+      }
+    }
+  }
+  $fromProcess = [Environment]::GetEnvironmentVariable($key)
+  if ($fromProcess) { return $fromProcess }
+  return $default
+}
+
+$apiPort = Read-GoalosEnv "GOALOS_API_PORT" "8000"
+$temporalUi = Read-GoalosEnv "GOALOS_TEMPORAL_UI_PORT" "8088"
+
 function Test-DockerReady {
   docker info 1>$null 2>$null
   return ($LASTEXITCODE -eq 0)
@@ -41,9 +59,9 @@ docker compose up -d postgres redis temporal temporal-ui
 Start-Sleep -Seconds 10
 docker compose ps
 
-$listeners = Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue
+$listeners = Get-NetTCPConnection -LocalPort $apiPort -State Listen -ErrorAction SilentlyContinue
 foreach ($c in $listeners) {
-  Write-Host "Kill PID $($c.OwningProcess) on port 8000"
+  Write-Host "Kill PID $($c.OwningProcess) on port $apiPort"
   Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue
 }
 
@@ -69,7 +87,7 @@ $ok = $false
 for ($i = 0; $i -lt 30; $i++) {
   Start-Sleep -Seconds 2
   try {
-    $h = Invoke-RestMethod "http://127.0.0.1:8000/health" -TimeoutSec 2
+    $h = Invoke-RestMethod "http://127.0.0.1:$apiPort/health" -TimeoutSec 2
     if ($h.status -eq "ok") {
       Write-Host ("health OK deepseek={0} llm={1}" -f $h.deepseek_configured, $h.llm_provider)
       $ok = $true
@@ -85,8 +103,8 @@ if (-not $ok) {
 
 Write-Host ""
 Write-Host "Backend started."
-Write-Host "  API         http://127.0.0.1:8000"
-Write-Host "  Docs        http://127.0.0.1:8000/docs"
-Write-Host "  Temporal UI http://127.0.0.1:8088"
+Write-Host "  API         http://127.0.0.1:$apiPort"
+Write-Host "  Docs        http://127.0.0.1:$apiPort/docs"
+Write-Host "  Temporal UI http://127.0.0.1:$temporalUi"
 Write-Host "Frontend: cd apps\web; npm run dev"
 Write-Host "Stop:     powershell -File scripts\stop-backend.ps1"

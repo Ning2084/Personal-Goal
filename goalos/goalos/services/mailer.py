@@ -208,6 +208,8 @@ async def deliver_mailbox(session: Any, *, user_id: str, goal: Any, subject: str
     """收件箱已经写好之后，再给对应邮箱发同一份。失败不影响收件箱。"""
     from goalos.db.models import UserRow
 
+    if goal is not None and (getattr(goal, "life_config", None) or {}).get("delivery", {}).get("channel") not in {"email", "both"}:
+        return {"sent": False, "reason": "not_subscribed"}
     user = await session.get(UserRow, user_id)
     prefs = user.preferences if user and isinstance(user.preferences, dict) else {}
     if not mail_enabled_for(prefs):

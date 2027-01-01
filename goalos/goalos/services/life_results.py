@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -10,11 +11,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
+from goalos.life_goals.delivery import result_kind
 from goalos.db.models import GoalRow, LifeResultRow, MemoryRow
 from goalos.life_goals.catalog import get_profile
 from goalos.llm.deepseek import get_deepseek_client, require_deepseek_configured
 
 ProduceSource = Literal["manual", "schedule"]
+log = logging.getLogger("goalos.life_results")
 
 
 def inbox_summary_line(text: str | None, *, limit: int = 160) -> str:
@@ -174,9 +177,14 @@ async def produce_period_result(
             await session.commit()
         return None
 
+    held = dict(goal.life_config or {})
+    if source == "schedule" and (held.get("publication_blocks") or {}).get(win.end.isoformat()):
+        return None
+
     client = get_deepseek_client()
     cfg = dict(goal.life_config or {})
     range_note = f"检索范围：{win.label_zh()}（{win.day_span_zh()}）"
+    meta: dict[str, Any] = {}
 
     if kind == "learn_tech":
         from goalos.life_goals.learn_pipeline import ensure_study, focus_for_today, format_checklist
@@ -301,7 +309,37 @@ async def produce_period_result(
         )[:160]
         body = body.strip() or summary
 
+    from goalos.agents.verifier import verify_life_publication
+    from goalos.db.models import EventRow
+
+    verdict = verify_life_publication(kind, body, meta if isinstance(meta, dict) else {})
+    session.add(EventRow(
+        goal_id=goal.id,
+        kind="publication_verification",
+        message=verdict.summary,
+        payload={"passed": verdict.passed, "issues": verdict.issues, "kind": kind},
+    ))
+    if not verdict.passed:
+        blocks = dict(cfg.get("publication_blocks") or {})
+        blocks[win.end.isoformat()] = verdict.summary
+        cfg["publication_blocks"] = blocks
+        goal.life_config = cfg
+        flag_modified(goal, "life_config")
+        await session.commit()
+        log.info("publication blocked goal=%s reason=%s", goal.id, verdict.summary)
+        return None
+
     if source == "schedule":
+        # 用户可能在检索期间关闭推送，落库前重新确认授权。
+        await session.refresh(goal, with_for_update=True)
+        latest = dict(goal.life_config or {})
+        if goal.status != "ACTIVE" or not latest.get("delivery", {}).get("enabled") or latest.get("delivery") != cfg.get("delivery"):
+            return None
+        if latest.get("last_produced_at") != cfg.get("last_produced_at"):
+            return None
+        if latest.get("preferences") != cfg.get("preferences"):
+            return None
+        cfg = {**latest, **{k: cfg[k] for k in ("cycle_snapshots", "last_news_pipeline", "last_reco_pipeline") if k in cfg}}
         cfg["last_produced_at"] = win.end.isoformat()
         # 周期出刊推进后，解除 edit 钉死，后续按 last_produced 正常排第二周
         if cfg.get("schedule_anchor_reason") == "edit":
@@ -310,19 +348,34 @@ async def produce_period_result(
             cfg["schedule_anchor_updated_at"] = datetime.now(timezone.utc).isoformat()
     else:
         cfg["last_manual_at"] = datetime.now(timezone.utc).isoformat()
+    if kind in ("news_brief", "media_reco", "novel_reco"):
+        from goalos.services.task_document import sync_document
+        sync_document(cfg, goal.title, body)
     goal.life_config = cfg
     flag_modified(goal, "life_config")
 
     row = LifeResultRow(
         user_id=user_id,
         goal_id=goal.id,
-        kind=kind,
+        kind=result_kind(goal) if source == "schedule" else kind,
         title=subject,
         summary=inbox_summary_line(summary),
         body=body,
     )
     session.add(row)
     await session.flush()
+    from goalos.config import settings
+    from goalos.memory.layers import remember_episode
+    from goalos.workspace.service import WorkspaceService
+
+    try:
+        await WorkspaceService().write_isolated(goal.id, "artifacts/latest.md", body or summary or "", source="publication")
+    except Exception:
+        log.warning("sandbox document write failed goal=%s", goal.id, exc_info=True)
+        if settings.require_stack:
+            raise
+        WorkspaceService().write(goal.id, "artifacts/latest.md", body or summary or "", source="publication")
+    await remember_episode(session, goal, f"已出刊 {subject}：{(summary or '')[:240]}")
     await session.commit()
     await session.refresh(row)
     from goalos.services.mailer import deliver_mailbox

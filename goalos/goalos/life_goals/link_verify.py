@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from html import unescape
 import logging
 import re
 from dataclasses import dataclass, field
@@ -10,7 +12,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from goalos.life_goals.news_sources import allowlist_domains, match_platform_name
+from goalos.life_goals.news_sources import match_platform_name
 
 log = logging.getLogger("goalos.news.verify")
 
@@ -42,6 +44,7 @@ class LinkCheck:
     platform: str | None = None
     source_kind: str = "official"  # official | local | self_media
     final_url: str | None = None
+    excerpt: str = ""
 
 
 @dataclass
@@ -155,28 +158,17 @@ BROWSER_UA = (
 )
 
 
-async def _probe(client: httpx.AsyncClient, url: str) -> httpx.Response:
-    """优先 GET（许多站点禁用 HEAD）；证书失败则降级 verify=False。"""
-    try:
-        resp = await client.get(url, follow_redirects=True)
-        return resp
-    except httpx.TransportError:
-        async with httpx.AsyncClient(
-            timeout=client.timeout,
-            headers=dict(client.headers),
-            follow_redirects=True,
-            verify=False,
-        ) as insecure:
-            return await insecure.get(url, follow_redirects=True)
-
-
-def _status_ok(code: int, *, allowlisted: bool) -> bool:
-    if 200 <= code < 400:
-        return True
-    # 权威站偶发 403/429，仍视为可达栏目（避免 LLM 真链被误杀）
-    if allowlisted and code in (401, 403, 429):
-        return True
-    return False
+def article_excerpt(resp: httpx.Response) -> str:
+    if "html" not in resp.headers.get("content-type", "").lower():
+        return ""
+    if "charset=" not in resp.headers.get("content-type", "").lower() and re.search(
+        rb"charset=[\"']?(gb2312|gbk|gb18030)", resp.content[:4096], re.I
+    ):
+        resp.encoding = "gb18030"
+    html = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", resp.text[:600000], flags=re.I | re.S)
+    paragraphs = re.findall(r"<p\b[^>]*>(.*?)</p>", html, re.S | re.I)
+    texts = [re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]*>", "", p))).strip() for p in paragraphs]
+    return " ".join(t for t in texts if len(t) >= 30)[:360]
 
 
 async def check_url(
@@ -198,11 +190,9 @@ async def check_url(
         return LinkCheck(url=url, ok=False, reason="缺少域名")
 
     kind, platform = classify_source(host, region, llm_platform)
-    allow = allowlist_domains(region)
-    on_allow = host_allowed(host, allow)
     try:
-        resp = await _probe(client, url)
-        if not _status_ok(resp.status_code, allowlisted=on_allow):
+        resp = await client.get(url, follow_redirects=True)
+        if not resp.is_success:
             # 文章页打不开则直接失败，禁止回退到站点首页（否则交付链接只剩平台页）
             return LinkCheck(
                 url=url,
@@ -219,6 +209,7 @@ async def check_url(
             platform=platform,
             source_kind=kind,
             final_url=final,
+            excerpt=article_excerpt(resp),
         )
     except httpx.TimeoutException:
         return LinkCheck(url=url, ok=False, reason="请求超时", platform=platform, source_kind=kind)
@@ -303,6 +294,21 @@ async def verify_events(
         headers={"User-Agent": BROWSER_UA, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"},
         follow_redirects=True,
     ) as client:
+        # Fetch each URL once, with bounded concurrency. Assemble the report in input order.
+        urls = {}
+        for ev in events:
+            if ev.title and ev.brief and ev.detail:
+                for src in ev.ensure_sources():
+                    if src.url:
+                        urls.setdefault(src.url, src.platform or ev.platform)
+        slots = asyncio.Semaphore(4)
+
+        async def probe(url, platform):
+            async with slots:
+                return await check_url(url, region=region, client=client, llm_platform=platform)
+
+        results = await asyncio.gather(*(probe(url, platform) for url, platform in urls.items()))
+        checks = dict(zip(urls, results))
         for ev in events:
             if not ev.title or not ev.brief:
                 report.failed.append({"event": ev.to_dict(), "reason": "缺少标题或列表简述"})
@@ -320,9 +326,7 @@ async def verify_events(
                 if not src.url:
                     fail_reasons.append("缺少链接")
                     continue
-                check = await check_url(
-                    src.url, region=region, client=client, llm_platform=src.platform or ev.platform
-                )
+                check = checks[src.url]
                 if not check.ok:
                     fail_reasons.append(check.reason or "验链失败")
                     continue

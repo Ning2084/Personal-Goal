@@ -35,7 +35,11 @@ class ToolRegistry:
 
 def default_registry() -> ToolRegistry:
     reg = ToolRegistry()
+    from goalos.life_goals.harness import input_tool
+
+    hitl = input_tool()["function"]
     specs = [
+        ToolSpec(name=hitl["name"], description=hitl["description"], schema=hitl["parameters"]),
         ToolSpec(
             name="workspace.read",
             description="Read a file from the goal workspace",

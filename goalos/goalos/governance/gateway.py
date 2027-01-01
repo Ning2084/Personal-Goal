@@ -117,7 +117,7 @@ class ToolGateway:
         existing = (
             await self.session.execute(select(ToolCallRow).where(ToolCallRow.idempotency_key == idem_key))
         ).scalar_one_or_none()
-        if existing:
+        if existing and existing.status == "ok" and action.tool_name != "request_user_input":
             self.session.add(
                 EventRow(
                     goal_id=goal_id,
@@ -129,6 +129,10 @@ class ToolGateway:
             await self.session.flush()
             return {"ok": True, "idempotent_replay": True, "result": existing.result, "tool_call_id": existing.id}
 
+        if existing:
+            # Previous failures and completed prompts must never be replayed as successful executions.
+            from uuid import uuid4
+            idem_key = uuid4().hex
         started = time.perf_counter()
         result = await self._dispatch(goal_id, action, args)
         result["duration_ms"] = int((time.perf_counter() - started) * 1000)
@@ -192,7 +196,12 @@ class ToolGateway:
 
     async def _dispatch(self, goal_id: str, action: AgentAction, args: dict[str, Any]) -> dict[str, Any]:
         tool = str(action.tool_name or "")
-        at = str(action.action_type)
+        at = getattr(action.action_type, "value", action.action_type)
+
+        if tool == "request_user_input":
+            from goalos.life_goals.harness import pause_agent
+            from uuid import uuid4
+            return pause_agent(await self.session.get(GoalRow, goal_id), args, action.tool_call_id or uuid4().hex)
 
         if at == "SEARCH" or tool == "search.web":
             data = self.researcher.search(args.get("query", action.reason))
@@ -210,11 +219,11 @@ class ToolGateway:
             notes_path = "research/notes.md"
             existing = self.workspace.read(goal_id, notes_path)
             content = (existing.get("content") or "") + f"\n\n## {args.get('query')}\n{data['summary']}\n"
-            self.workspace.write(goal_id, notes_path, content, source="researcher")
+            await self.workspace.write_isolated(goal_id, notes_path, content, source="researcher")
             return {"ok": True, "data": data}
 
         if at == "WRITE_WORKSPACE" or tool == "workspace.write":
-            meta = self.workspace.write(goal_id, args["path"], args.get("content", ""), source="agent")
+            meta = await self.workspace.write_isolated(goal_id, args["path"], args.get("content", ""), source="agent")
             return {"ok": True, "data": meta}
 
         if at == "READ_WORKSPACE" or tool == "workspace.read":
@@ -246,7 +255,7 @@ class ToolGateway:
             return {"ok": result.exit_code == 0, "data": result.__dict__}
 
         if at == "CREATE_ARTIFACT" or tool == "artifact.create":
-            meta = self.workspace.write(goal_id, args["path"], args.get("content", ""), source="artifact")
+            meta = await self.workspace.write_isolated(goal_id, args["path"], args.get("content", ""), source="artifact")
             art = ArtifactRow(
                 goal_id=goal_id,
                 name=args.get("name", args["path"]),

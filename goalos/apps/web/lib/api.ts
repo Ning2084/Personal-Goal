@@ -48,10 +48,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     res = await fetch(`${API_BASE}${path}`, {
       ...init,
+      signal: init?.signal ?? AbortSignal.timeout(55000),
       headers,
       cache: "no-store",
     });
-  } catch {
+  } catch (error) {
+    if ((error as Error).name === "TimeoutError") throw new ApiError("请求超时，请重试。", 0);
     throw new ApiError("无法连接后端（Failed to fetch）。请确认 API 已启动，并刷新页面后重试。", 0);
   }
 
@@ -265,7 +267,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ kind, description, title, auto_start: false }),
     }),
-  listGoals: () => request<Goal[]>("/api/goals"),
+  listGoals: () => request<Goal[]>("/api/goals?compact=true"),
   getGoal: (id: string) => request<Goal>(`/api/goals/${id}`),
   createGoal: (description: string, title?: string, kind?: string, life_config?: Record<string, unknown>) =>
     request<Goal>("/api/goals", {
@@ -349,14 +351,41 @@ export const api = {
       method: "POST",
     }),
   listChat: (goalId: string) => request<ChatMessage[]>(`/api/goals/${goalId}/chat`),
-  postChat: (goalId: string, content: string, sessionId?: string) =>
+  postChat: (
+    goalId: string,
+    content: string,
+    sessionId?: string,
+    marker?: string | null,
+    answers?: { question: string; value: string }[],
+  ) =>
     request<ChatMessage>(`/api/goals/${goalId}/chat`, {
       method: "POST",
-      body: JSON.stringify({ content, session_id: sessionId || undefined }),
+      body: JSON.stringify({
+        content,
+        session_id: sessionId || undefined,
+        marker: marker || undefined,
+        answers: answers?.length ? answers : undefined,
+      }),
     }),
-  chatStream: (goalId: string, content: string, sessionId?: string, confirm?: string, confirmQuestion?: string) =>
+  createTaskStream: (description: string, kind: string, signal: AbortSignal, life_config?: Record<string, unknown>) =>
+    fetch(API_BASE + "/api/goals/stream", {
+      method: "POST", signal,
+      headers: { "Content-Type": "application/json", ...(authToken ? { Authorization: "Bearer " + authToken } : {}) },
+      body: JSON.stringify({ description, kind, life_config }),
+      cache: "no-store",
+    }),
+  chatStream: (
+    goalId: string,
+    content: string,
+    sessionId?: string,
+    confirm?: string,
+    confirmQuestion?: string,
+    marker?: string | null,
+    answers?: { question: string; value: string }[],
+    signal?: AbortSignal,
+  ) =>
     fetch(`${API_BASE}/api/goals/${goalId}/chat/stream`, {
-      method: "POST",
+      method: "POST", signal,
       headers: {
         "Content-Type": "application/json",
         ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
@@ -366,6 +395,8 @@ export const api = {
         session_id: sessionId || undefined,
         confirm: confirm || undefined,
         confirm_question: confirmQuestion || undefined,
+        marker: marker || undefined,
+        answers: answers?.length ? answers : undefined,
       }),
       cache: "no-store",
     }),
@@ -399,6 +430,8 @@ export const api = {
   observe: () =>
     request<{
       langfuse: { enabled: boolean; host: string };
+      quality: Array<{ group: string; label: string; key: string; detail: string; value: number | null; n: number }>;
+      requests: Array<{ trace_id: string; goal: string; at: string; status: string; duration_ms?: number; first_activity_ms?: number; code?: string; ttft?: number | null; k?: number; pool?: number; stages: Array<{name: string; ms?: number}> }>;
       metrics: Array<{ group: string; label: string; available: boolean; value: string | null; detail: string }>;
       agent_runs: Array<{
         id: string;
@@ -420,7 +453,15 @@ export const api = {
         at?: string | null;
       }>;
       series?: Array<{ name: string; source: string; points: Array<{ t: string; v: number }> }>;
+      headline?: { title: string; source: string; points: Array<{ t: string; v: number }> };
+      radar?: Array<{ label: string; ratio: number }>;
+      bars?: Array<{ label: string; value: number }>;
     }>("/api/observe"),
+  setDelivery: (goalId: string, enabled: boolean, channel?: "inbox" | "email" | "both") =>
+    request<Goal>(`/api/goals/${goalId}/delivery`, {
+      method: "POST",
+      body: JSON.stringify({ enabled, channel }),
+    }),
   getTrace: (goalId: string) => request<Record<string, unknown>>(`/api/goals/${goalId}/trace`),
   listTasks: (goalId: string) => request<GoalTask[]>(`/api/goals/${goalId}/tasks`),
   listMilestones: (goalId: string) => request<Milestone[]>(`/api/goals/${goalId}/milestones`),

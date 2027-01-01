@@ -1,13 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type Approval, type ChatMessage, type LifeResult } from "@/lib/api";
-import { chatJob, runChatInBackground, subscribeChatJobs } from "@/lib/backgroundChat";
+import { api, notifyGoalsChanged, type Approval, type ChatMessage, type LifeResult } from "@/lib/api";
+import { chatJob, runChatInBackground, stopChat, subscribeChatJobs, type ChatJob, type Step } from "@/lib/backgroundChat";
 import { sessionsOf } from "@/lib/project";
-import { useAuth } from "@/lib/auth";
-import { Composer } from "@/components/Composer";
+import { Composer, markerView, splitMarkerLead, type QuickMarker } from "@/components/Composer";
+import { CircleAlert } from "lucide-react";
+import { ExecutionTrail } from "@/components/ExecutionTrail";
+import { ChatMarkdown } from "@/components/ChatMarkdown";
 import { ResultBody } from "@/components/ResultBody";
-import { kindLabel } from "@/lib/formatContent";
 
 function isPlaceholder(message: ChatMessage) {
   return message.role === "assistant" && ((message.content || "").trim() === "（模型未返回内容）" || message.metadata?.kind === "param_interrupt");
@@ -49,6 +50,111 @@ function suggest(question: string, corpus: string) {
   return { title: "沿用当前内容", detail: "按已经写在对话里的说法", value: "按当前内容" };
 }
 
+type InterruptOption = { title: string; detail?: string; value: string; recommended?: boolean };
+
+function interruptCards(questions: string[], lifeConfig: Record<string, unknown> | undefined, corpus: string) {
+  const stored = Array.isArray(lifeConfig?.interrupts) ? (lifeConfig?.interrupts as { question?: string; options?: InterruptOption[] }[]) : [];
+  return questions.map((ask) => {
+    const found = stored.find((item) => item?.question === ask);
+    const options = (found?.options || []).filter((opt) => opt?.title && opt?.value);
+    if (options.length) return { question: ask, options };
+    const hinted = suggest(ask, corpus);
+    return { question: ask, options: [{ title: hinted.title, detail: hinted.detail, value: hinted.value, recommended: true }] };
+  });
+}
+
+const PREFERENCE_LABELS: Record<string, string> = {
+  goal_text: "内容",
+  title_phrase: "方向",
+  topics: "关注领域",
+  region: "地区",
+  language: "语言",
+  content_language: "语言",
+  media_types: "影视类型",
+  genres: "题材",
+  reco_count: "推荐数量",
+  avoid_genres: "不看",
+  length_pref: "篇幅",
+  origin: "出发",
+  destination: "目的地",
+  party_size: "人数",
+  interests: "兴趣",
+  pace: "节奏",
+  location: "地点",
+  meal_slot: "餐次",
+  cuisine_prefs: "口味",
+  avoid_cuisines: "不吃",
+  budget_cny: "预算",
+  week_count: "周数",
+  cadence: "周期",
+  exclude_keywords: "排除",
+  transport_prefs: "交通",
+  hotel_prefs: "住宿",
+  hours: "每周时间",
+  level: "当前基础",
+  outcome: "验收目标",
+  constraints: "限制条件",
+  resources: "已有资源",
+  platform: "平台偏好",
+  author: "作者偏好",
+  depart_at: "出发时间",
+  return_at: "返程时间",
+  sources: "信息来源",
+  weekly_hours: "每周投入",
+  goal_theme: "目标类型",
+};
+
+const PREFERENCE_ORDER = Object.keys(PREFERENCE_LABELS);
+
+const CADENCE_LABELS: Record<string, string> = {
+  weekly: "每周",
+  biweekly: "每两周",
+  monthly: "每月",
+  bimonthly: "每两月",
+  quarterly: "每季度",
+  semiannual: "每半年",
+  daily: "每天",
+  on_demand: "按需",
+  event: "按行程",
+  weekday_lunch: "工作日午餐",
+};
+
+function preferenceText(key: string, value: unknown): string {
+  if (value == null || value === true || value === false) return "";
+  const raw = Array.isArray(value) ? value.map((item) => String(item).trim()).filter((item) => item && item !== "其他") : [String(value).trim()];
+  const parts = raw.filter((item) => item && item !== "未确认" && item !== "（未设）");
+  if (!parts.length) return "";
+  if (key === "week_count") {
+    const count = parts[0].replace(/周$/, "");
+    return count ? `${count}周` : "";
+  }
+  if (key === "cadence") return parts.map((item) => CADENCE_LABELS[item] || item).join("、");
+  if (key === "party_size") return parts[0].endsWith("人") ? parts[0] : `${parts[0]}人`;
+  if (key === "budget_cny" && /^\d+$/.test(parts[0])) return `${parts[0]}元`;
+  return parts.join("、");
+}
+
+function preferenceRows(lifeConfig: Record<string, unknown> | undefined, goalKind?: string, goalTitle?: string) {
+  const prefs = (lifeConfig?.preferences || {}) as Record<string, unknown>;
+  const seen = new Set<string>();
+  const rows: { label: string; value: string }[] = [];
+  for (const key of PREFERENCE_ORDER) {
+    if (goalKind === "learn_tech" && (key === "cadence" || (key === "goal_text" && prefs.title_phrase))) continue;
+    const label = PREFERENCE_LABELS[key];
+    if (!label || seen.has(label)) continue;
+    const text = preferenceText(key, prefs[key]);
+    if (!text) continue;
+    if (key === "title_phrase" && rows.some((row) => row.value.includes(text) || text.includes(row.value))) continue;
+    seen.add(label);
+    rows.push({ label, value: text.length > 80 ? `${text.slice(0, 80)}…` : text });
+  }
+  const titled = (goalTitle || "").trim();
+  if (goalKind === "learn_tech" && titled && !rows.some((row) => row.label === "内容" || row.label === "方向")) {
+    rows.unshift({ label: "内容", value: titled.length > 80 ? `${titled.slice(0, 80)}…` : titled });
+  }
+  return rows;
+}
+
 function openClarify(rows: ChatMessage[]): string | null {
   for (let i = rows.length - 1; i >= 0; i -= 1) {
     const row = rows[i];
@@ -64,6 +170,9 @@ export function GoalChat({
   goalId,
   goalKind,
   goalTitle,
+  criteria,
+  background,
+  deadline,
   questions = [],
   lifeConfig,
   sessionId,
@@ -75,6 +184,9 @@ export function GoalChat({
   goalId: string;
   goalKind?: string;
   goalTitle?: string;
+  criteria?: string[];
+  background?: string | null;
+  deadline?: string | null;
   questions?: string[];
   lifeConfig?: Record<string, unknown>;
   sessionId?: string;
@@ -83,7 +195,6 @@ export function GoalChat({
   onReviewWeek?: (week: number) => void;
   onRefresh?: () => void;
 }) {
-  const { user } = useAuth();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
@@ -91,16 +202,33 @@ export function GoalChat({
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<Approval[]>([]);
   const [results, setResults] = useState<LifeResult[]>([]);
-  const [open, setOpen] = useState(goalKind === "learn_tech");
+  const doc = lifeConfig?.document as { title: string; body: string; version: number; updated_at: string } | undefined;
+  const delivery = (lifeConfig?.delivery || {}) as { pending?: boolean; stage?: string; enabled?: boolean; channel?: string; ask?: string };
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (window.innerWidth >= 768 && !lifeConfig?.is_project) setOpen(true);
+  }, [goalId, doc?.version]);
   const [wide, setWide] = useState(false);
   const [reading, setReading] = useState<LifeResult | null>(null);
-  const [qIndex, setQIndex] = useState(0);
+  const [viewDoc, setViewDoc] = useState(false);
   const [approvalIndex, setApprovalIndex] = useState(0);
   const [other, setOther] = useState("");
+  const [jobState, setJob] = useState<ChatJob>();
+  const produce = lifeConfig?.produce_job as {status?:string; error?:string} | undefined;
+  const storedError = lifeConfig?.execution_error as {trace_id: string} | undefined;
+  const intake = (lifeConfig?.intake_steps || []) as Step[];
   const [live, setLive] = useState("");
   const [confirmed, setConfirmed] = useState(false);
   const logRef = useRef<HTMLDivElement>(null);
   const held = useRef(false);
+
+  const latestVersion = useRef(doc?.version);
+  useEffect(() => {
+    if (doc?.version && latestVersion.current !== doc.version) {
+      latestVersion.current = doc.version;
+      void api.listGoalResults(goalId).then(setResults).catch(() => undefined);
+    }
+  }, [goalId, doc?.version]);
 
   const load = useCallback(async () => {
     const [rows, files, approvals] = await Promise.all([
@@ -117,38 +245,42 @@ export function GoalChat({
     void load().catch((e) => setError(String((e as Error).message || e)));
   }, [load]);
 
-  const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-
+  const lastJob = useRef<ReturnType<typeof chatJob>>(undefined);
   useEffect(() => {
     const apply = () => {
       const job = chatJob(goalId, sessionId);
-      if (!job) return;
+      if (!job || lastJob.current === job) return;
+      lastJob.current = job;
+      setJob(job);
       if (job.status === "running") {
         setBusy(true);
+        setError(null);
         setLive(job.partial || "");
         return;
       }
       setBusy(false);
       setLive("");
-      if (job.status === "error") setError(job.error || "生成失败");
-      void load();
+      if (job.status === "done" && job.steps.some(s => s.name === "document.save")) notifyGoalsChanged();
+      if (job.status === "error") {
+        setConfirmed(false);
+        setError(job.error || "生成失败");
+      }
+      if (job.status === "stopped") {
+        setStopped(true);
+        setConfirmed(false);
+      }
+      void load().catch(() => setError("无法刷新消息，请重新打开任务。"));
+      onRefresh?.();
     };
     apply();
     return subscribeChatJobs(apply);
   }, [goalId, sessionId, load]);
 
-  const qCursor = questions.length ? Math.min(qIndex, questions.length - 1) : 0;
-  const question = questions[qCursor] || null;
+  const question = questions[0] || null;
   const approvalAt = pending.length ? Math.min(approvalIndex, pending.length - 1) : 0;
   const approval = pending[approvalAt] || null;
 
-  async function send(text: string) {
+  async function send(text: string, marker: QuickMarker | null = null) {
     const trimmed = text.trim();
     if (!trimmed || busy || question || chatJob(goalId, sessionId)?.status === "running") return;
     setBusy(true);
@@ -163,14 +295,11 @@ export function GoalChat({
         role: "user",
         content: trimmed,
         created_at: new Date().toISOString(),
-        metadata: sessionId ? { session_id: sessionId } : {},
+        metadata: { ...(sessionId ? { session_id: sessionId } : {}), ...(marker ? { marker } : {}) },
       },
     ]);
     try {
-      await runChatInBackground(goalId, trimmed, sessionId);
-      if (!mounted.current) return;
-      await load();
-      onRefresh?.();
+      await runChatInBackground(goalId, trimmed, sessionId, undefined, undefined, marker);
     } catch (e) {
       setError(String((e as Error).message || e));
       await load().catch(() => undefined);
@@ -179,36 +308,54 @@ export function GoalChat({
     }
   }
 
-  async function confirm(value: string) {
+  async function confirm(value: string, ask?: string, answers?: { question: string; value: string }[]) {
     const trimmed = value.trim();
-    if (!trimmed || busy || chatJob(goalId, sessionId)?.status === "running") return;
+    if ((!trimmed && !answers?.length) || busy || chatJob(goalId, sessionId)?.status === "running") return;
     const original = [...messages].reverse().find((item) => item.role === "user")?.content || trimmed;
     setConfirmed(true);
+    setOther("");
     setBusy(true);
     setStopped(false);
     setError(null);
     setMessages((prev) => prev.filter((item) => !isPlaceholder(item)));
     try {
-      await runChatInBackground(goalId, original, sessionId, trimmed, question || undefined);
-      if (!mounted.current) return;
-      await load();
-      onRefresh?.();
+      await runChatInBackground(
+        goalId,
+        original,
+        sessionId,
+        answers?.length ? undefined : trimmed,
+        answers?.length ? undefined : ask || question || undefined,
+        null,
+        answers,
+      );
+
     } catch (e) {
       setError(String((e as Error).message || e));
+      setOther(trimmed);
+      setConfirmed(false);
+      await onRefresh?.();
       await load().catch(() => undefined);
     } finally {
       setBusy(false);
     }
   }
 
-  async function interrupt() {
-    setStopped(true);
-    setBusy(false);
+  async function chooseDelivery(enabled: boolean, channel?: "inbox" | "email" | "both") {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
     try {
-      await api.pauseGoal(goalId);
-    } catch {
-      /* 停下只保证这一轮不再往下展示 */
+      await api.setDelivery(goalId, enabled, channel);
+      await onRefresh?.();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
     }
+  }
+
+  function interrupt() {
+    stopChat(goalId, sessionId);
   }
 
   async function decide(decision: "APPROVED" | "REJECTED", target: Approval) {
@@ -217,38 +364,38 @@ export function GoalChat({
       ...prev,
       { id: `tmp_${Date.now()}`, goal_id: goalId, role: "user", content: label, created_at: new Date().toISOString() },
     ]);
-    await api.decideApproval(target.id, decision);
-    setPending((prev) => prev.filter((a) => a.id !== target.id));
-    setApprovalIndex(0);
-    await load();
+    setBusy(true);
+    setError(null);
+    try {
+      await api.decideApproval(target.id, decision);
+      setPending((prev) => prev.filter((a) => a.id !== target.id));
+      setApprovalIndex(0);
+      await load();
+    } catch (err) {
+      setError((err as Error).message);
+      await load().catch(() => undefined);
+    } finally {
+      setBusy(false);
+    }
   }
 
-  const FIELD: Record<string, string> = {
-    topics: "主题",
-    topic: "主题",
-    cadence: "周期",
-    region: "地域",
-    language: "语言",
-    hours: "每周时间",
-    city: "城市",
-    taste: "口味",
-    genre: "题材",
-  };
-  const rows: { label: string; value: string }[] = [];
-  if (user?.name) rows.push({ label: "名字", value: user.name });
-  if (user?.email) rows.push({ label: "邮箱", value: user.email });
-  const task = goalTitle || kindLabel(goalKind);
-  if (task) rows.push({ label: "任务", value: task });
-  for (const [key, value] of Object.entries(lifeConfig || {})) {
-    const label = FIELD[key];
-    if (!label || (typeof value !== "string" && typeof value !== "number")) continue;
-    const text = String(value).trim();
-    if (!text || text.length > 48) continue;
-    rows.push({ label, value: text });
-  }
+  const rows = preferenceRows(lifeConfig, goalKind, goalTitle);
+  if (background && !background.includes("User answers:")) rows.push({label: "目标背景", value: background});
+  if (deadline) rows.push({label: "截止时间", value: deadline});
+  const totalQuestions = Number(lifeConfig?.question_count || questions.length);
+  const current = totalQuestions - questions.length + 1;
+  const channels = { inbox: "当前项目收件箱", email: "用户邮箱", both: "两个都发送" } as const;
+  const channel = delivery.channel as keyof typeof channels;
+  const scheduleName = ({
+    news_brief: "周期报道", media_reco: "影视推荐", novel_reco: "书单推送",
+    learn_tech: "每日重点", trip_plan: "行程提醒", dining_reco: "用餐提醒",
+  } as Record<string, string>)[goalKind || ""];
+  const hasSchedule = Boolean(scheduleName && doc && delivery.ask);
+  const deliveryPrompt = delivery.stage === "channel" ? "发送到哪里？" : delivery.ask || "是否启动" + scheduleName + "？";
 
   const firstSession = sessionsOf({ life_config: lifeConfig })[0]?.id || "";
   const shown = messages.filter((m) => {
+    if (m.metadata?.kind === "delivery" || m.metadata?.kind === "param_interrupt") return false;
     if (!sessionId) return true;
     const sid = String(m.metadata?.session_id || "");
     if (!sid) return sessionId === firstSession;
@@ -259,11 +406,13 @@ export function GoalChat({
   const showApproval = Boolean(approval);
   const showInfo = !showApproval && !confirmed && Boolean(infoPrompt);
   const corpus = [goalTitle, ...shown.map((item) => item.content)].filter(Boolean).join("\n");
-  const suggested = infoPrompt ? suggest(infoPrompt, corpus) : null;
+  const cards = showInfo ? interruptCards([infoPrompt], lifeConfig, corpus) : [];
+  const suggested = cards[0]?.options[0] ? cards[0].options[0] : infoPrompt ? suggest(infoPrompt, corpus) : null;
 
   useEffect(() => {
     setConfirmed(false);
-  }, [questions.join("\n"), clarify]);
+    setOther("");
+  }, [goalId, questions.join("\n"), clarify]);
 
   useEffect(() => {
     if (!showInfo) {
@@ -278,12 +427,12 @@ export function GoalChat({
 
   useEffect(() => {
     const el = logRef.current;
-    if (!el || reading) return;
+    if (!el || reading || viewDoc) return;
     el.scrollTop = el.scrollHeight;
-  }, [live, messages.length, reading]);
+  }, [live, messages.length, reading, viewDoc, jobState?.steps.length, error]);
 
   return (
-    <div className="flex h-[calc(100vh-4.5rem)] min-h-[540px] overflow-hidden rounded-2xl border border-[#E6E6E8] bg-white">
+    <div className="relative flex h-[calc(100dvh-4.5rem)] min-h-[540px] overflow-hidden rounded-2xl border border-[#E6E6E8] bg-white">
       <div className="flex min-w-0 flex-1 flex-col">
         <div className="flex items-center justify-end px-3 py-2">
           <button
@@ -301,43 +450,69 @@ export function GoalChat({
           </button>
         </div>
         <div ref={logRef} className={`flex-1 space-y-4 overflow-y-auto px-4 py-2 ${reading ? "" : "chat-log"}`}>
-          {reading ? (
+          {viewDoc && doc ? (
+            <article className="mx-auto max-w-3xl pb-6">
+              <div className="mb-4 flex items-center justify-between text-sm">
+                <button type="button" onClick={() => setViewDoc(false)}>返回对话</button>
+                <a className="underline" href={"data:text/markdown;charset=utf-8," + encodeURIComponent(doc.body)} download={fileName(doc.title)}>下载 Markdown</a>
+              </div>
+              <ResultBody body={doc.body} />
+            </article>
+          ) : reading ? (
             <div>
               <button type="button" className="mb-3 text-sm text-ink" onClick={() => setReading(null)}>
                 返回对话
               </button>
               <h2 className="mb-3 text-lg font-semibold text-ink">{fileName(reading.title)}</h2>
-              <ResultBody body={reading.body || reading.summary} wide />
+              <ResultBody body={reading.body || reading.summary} />
             </div>
           ) : (
             shown.map((m) => {
               if (isPlaceholder(m)) return null;
-              const text = m.role === "user" ? m.content : visibleText(m.content);
+              const marked = m.role === "user" ? splitMarkerLead(m.content) : null;
+              const tag = marked?.label ? { label: marked.label, chip: marked.chip || "" } : markerView(String(m.metadata?.marker || ""));
+              const text = marked ? marked.text : visibleText(m.content);
               if (!text) return null;
               return (
                 <div key={m.id} className={m.role === "user" ? "flex justify-end" : "flex justify-start"}>
-                  <div
-                    className={`max-w-[85%] whitespace-pre-wrap text-sm leading-relaxed text-ink ${
-                      m.role === "user"
-                        ? "rounded-2xl bg-[#F3F3F4] px-4 py-2"
-                        : "rounded-2xl border border-[#E6E6E8] bg-[#FAFAFA] px-4 py-3"
-                    }`}
-                  >
-                    {text}
+                  <div className={`flex flex-col gap-1 ${m.role === "user" ? "max-w-[85%] items-end" : "w-full max-w-3xl items-start"}`}>
+                    {m.role === "assistant" && Array.isArray(m.metadata?.steps) &&
+                      <ExecutionTrail steps={m.metadata.steps as Step[]} />}
+                    {tag?.label && tag.chip ? (
+                      <span className={`inline-flex items-center rounded-md px-2 py-0.5 text-xs ${tag.chip}`}>{tag.label}</span>
+                    ) : null}
+                    {m.role === "user" ? (
+                      <div className="whitespace-pre-wrap rounded-2xl bg-[#F3F3F4] px-4 py-2 text-sm leading-relaxed text-ink">{text}</div>
+                    ) : (
+                      <div className="w-full py-0.5">
+                        <ChatMarkdown text={text} />
+                      </div>
+                    )}
                   </div>
                 </div>
               );
             })
           )}
+          {!viewDoc && !reading && !showApproval && <>
+            {showInfo && intake.length > 0 && <ExecutionTrail steps={intake}/>}
+            {!showInfo && jobState && (jobState.status === "running" || jobState.status === "error") &&
+              <ExecutionTrail steps={jobState.steps} running={jobState.status === "running"} failed={jobState.status === "error"}/>}
+          </>}
           {live && !reading && !showInfo ? (
-            <div className="flex justify-start">
-              <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl border border-[#E6E6E8] bg-[#FAFAFA] px-4 py-3 text-sm leading-relaxed text-ink">{live}</div>
+            <div className="flex w-full max-w-3xl justify-start">
+              <div className="w-full py-0.5"><ChatMarkdown text={live} /></div>
             </div>
           ) : null}
-          {busy && !live && !reading && !showInfo && <p className="text-sm text-[#5C5C5C]">...</p>}
           {stopped && <p className="text-sm text-[#5C5C5C]">已停下</p>}
         </div>
-        {error && <p className="px-4 pb-1 text-xs text-amber">{error}</p>}
+        {!busy && (error || storedError || produce?.status === "failed" || goalStatus === "FAILED" || goalStatus === "BLOCKED") &&
+          <div role="alert" className="mx-3 mt-2 flex flex-wrap items-center gap-2 rounded-xl border border-[#efd9ca] bg-[#fff9f5] px-3 py-2 text-sm text-[#8a4429]">
+            <CircleAlert size={15}/><span>{error || (produce?.status === "failed" ? "上次定期生成失败，请检查服务状态。" : "上次执行失败，已保留任务条件。")}</span>
+            {(jobState?.status === "error" || storedError) && !infoPrompt && !deliveryPending(lifeConfig) &&
+              <button type="button" className="ml-auto underline" onClick={() => void send(jobState?.input || "重新生成")}>重试</button>}
+            {(jobState?.traceId || storedError?.trace_id) && <a className="text-xs underline"
+              href={"/observe?trace=" + (jobState?.traceId || storedError?.trace_id)}>查看链路</a>}
+          </div>}
         <div className="p-3">
           {showApproval && approval ? (
             <AskCard
@@ -363,19 +538,18 @@ export function GoalChat({
           ) : null}
           {showInfo && suggested ? (
             <AskCard
-              prompt={infoPrompt}
-              index={question ? qCursor : 0}
-              total={question ? questions.length : 1}
-              onPrev={() => setQIndex((n) => Math.max(0, n - 1))}
-              onNext={() => setQIndex((n) => Math.min(questions.length - 1, n + 1))}
-              options={[
-                {
-                  title: suggested.title,
-                  detail: suggested.detail,
-                  recommended: true,
-                  onPick: () => void confirm(suggested.value),
-                },
-              ]}
+              key={infoPrompt}
+              prompt={(totalQuestions > 1 ? current + " / " + totalQuestions + "　" : "") + (cards[0]?.question || infoPrompt)}
+              index={0}
+              total={1}
+              onPrev={() => undefined}
+              onNext={() => undefined}
+              options={(cards[0]?.options || [suggested]).map((opt) => ({
+                title: opt.title,
+                detail: opt.detail || "",
+                recommended: Boolean(opt.recommended),
+                onPick: () => void confirm(opt.value, cards[0]?.question || infoPrompt),
+              }))}
               other={other}
               onOther={setOther}
               disabled={busy}
@@ -383,20 +557,31 @@ export function GoalChat({
                 const text = other.trim();
                 if (!text || busy) return;
                 setOther("");
-                void confirm(text);
-              }}
-              onIndifferent={() => {
-                if (busy) return;
-                setOther("");
-                void confirm("无偏好");
+                void confirm(text, infoPrompt);
               }}
             />
           ) : null}
-          {!showApproval && !showInfo ? (
+          {deliveryPending(lifeConfig) && !showApproval && !showInfo ? (
+            <AskCard
+              prompt={deliveryPrompt}
+              index={0} total={1} disabled={busy}
+              onPrev={() => undefined} onNext={() => undefined}
+              options={delivery.stage === "channel" ?
+                (Object.keys(channels) as Array<keyof typeof channels>).map(key => ({
+                  title: channels[key],
+                  detail: "",
+                  onPick: () => void chooseDelivery(true, key)
+                })) : [
+                  {title: "启动", detail: "", onPick: () => void chooseDelivery(true)},
+                  {title: "不启动", detail: "", onPick: () => void chooseDelivery(false)},
+                ]}
+            />
+          ) : null}
+          {!showApproval && !showInfo && !deliveryPending(lifeConfig) ? (
             <Composer
               value={input}
               onChange={setInput}
-              onSubmit={(text) => void send(text)}
+              onSubmit={(text, marker) => void send(text, marker)}
               disabled={busy}
               onStop={() => void interrupt()}
               placeholder="输入消息，回车发送"
@@ -405,34 +590,39 @@ export function GoalChat({
         </div>
       </div>
       {open && (
-        <aside className={`flex shrink-0 flex-col border-l border-[#E6E6E8] bg-[#FAFAFA] ${wide ? "w-[28rem]" : "w-80"}`}>
+        <aside aria-label="任务侧栏" className={`flex max-w-full shrink-0 flex-col overflow-y-auto border-l border-[#E6E6E8] bg-[#FAFAFA] max-md:absolute max-md:inset-y-0 max-md:right-0 max-md:z-10 max-md:shadow-xl ${wide ? "w-[min(28rem,45%)] max-md:w-full" : "w-[min(19rem,31%)] max-md:w-80"}`}>
           <div className="flex items-center justify-end border-b border-[#E6E6E8] px-3 py-2">
-            <button type="button" className="text-xs text-[#5C5C5C]" onClick={() => setWide((v) => !v)}>
+            <button type="button" className="mr-auto text-xs text-[#5C5C5C]" onClick={() => setOpen(false)}>收起侧栏</button>
+            <button type="button" className="hidden text-xs text-[#5C5C5C] md:block" onClick={() => setWide((v) => !v)}>
               {wide ? "缩小" : "扩大"}
             </button>
           </div>
-          {goalKind === "learn_tech" ? (
-            <TaskList lifeConfig={lifeConfig} waiting={Boolean(question)} busy={reviewBusy} onReview={onReviewWeek} />
-          ) : null}
-          <div className="border-b border-[#E6E6E8] p-4">
-            <div className="text-sm font-medium text-ink">用户画像</div>
-            <dl className="mt-3">
-              {rows.map((row) => (
-                <div key={`${row.label}-${row.value}`} className="flex gap-3 py-1 text-sm">
-                  <dt className="w-16 shrink-0 text-[#6E6E6E]">{row.label}</dt>
-                  <dd className="min-w-0 break-all text-ink">{row.value}</dd>
-                </div>
-              ))}
-            </dl>
-          </div>
-          <div className="flex-1 overflow-y-auto p-3">
-            <div className="px-1 pb-2 text-sm font-medium text-ink">产出</div>
+          <section className="border-b border-[#E6E6E8] px-4 py-5">
+            <h2 className="text-sm font-semibold text-ink">用户画像</h2>
+            {rows.length > 0 && <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-4 gap-y-2.5 text-sm leading-6">
+              {rows.map(row => <div className="contents" key={row.label}>
+                <dt className="text-[#686868]">{row.label}</dt>
+                <dd className="min-w-0 break-words text-ink">{row.value}</dd>
+              </div>)}
+            </dl>}
+          </section>
+          <section className="border-b border-[#E6E6E8] px-4 py-5">
+            <h2 className={`flex justify-between text-sm font-semibold text-ink ${doc || results.length ? "mb-3" : ""}`}>产出
+              {doc ? <span className="text-xs font-normal text-[#1F7A4D]">v{doc.version}</span> : null}
+            </h2>
+            {doc ? <button type="button" className="block w-full rounded-xl border border-[#E6E6E8] bg-white px-3 py-3 text-left text-sm hover:border-[#1F7A4D]"
+              onClick={() => { setReading(null); setViewDoc(true); if (window.innerWidth < 768) setOpen(false); }}>
+              <span className="block break-words font-medium">{fileName(doc.title)}</span>
+              <time className="mt-1.5 block text-xs tabular-nums text-[#666]">{new Date(doc.updated_at).toLocaleString()}</time>
+            </button> : null}
             {results.map((file) => (
               <button
                 key={file.id}
                 type="button"
                 className="block w-full truncate rounded-lg px-2 py-2 text-left text-sm text-ink hover:bg-white"
                 onClick={() => {
+                  setViewDoc(false);
+                  if (window.innerWidth < 768) setOpen(false);
                   setReading(file);
                   if (!file.is_read) void api.markInboxRead(file.id);
                 }}
@@ -440,7 +630,29 @@ export function GoalChat({
                 {fileName(file.title)}
               </button>
             ))}
-          </div>
+          </section>
+          {hasSchedule && <section className="border-b border-[#E6E6E8] px-4 py-5">
+            <h2 className="text-sm font-semibold text-ink">{scheduleName}</h2>
+            <div className="mt-3 flex gap-1 rounded-lg bg-[#ECECEE] p-1 text-sm" role="group" aria-label={scheduleName}>
+              {[true, false].map(enabled => {
+                const selected = delivery.enabled === enabled;
+                return <button key={String(enabled)} type="button" aria-pressed={selected} disabled={busy || selected}
+                  className={`flex-1 rounded-md py-1.5 transition-colors ${selected ? "bg-white font-medium text-ink shadow-sm" : "text-[#666] hover:text-ink"}`}
+                  onClick={() => void chooseDelivery(enabled)}>{enabled ? "启动" : "不启动"}</button>;
+              })}
+            </div>
+            {delivery.enabled && <button className="mt-3 flex w-full justify-between text-xs text-[#555]" type="button"
+              disabled={busy} onClick={() => void chooseDelivery(true)}><span>{channels[channel]}</span><span>更改渠道</span></button>}
+          </section>}
+          {goalKind === "learn_tech" && doc && (
+            <TaskList lifeConfig={lifeConfig} waiting={Boolean(question)} busy={reviewBusy} onReview={onReviewWeek} />
+          )}
+          {!!criteria?.length && doc && (
+            <details className="border-t border-[#E6E6E8] p-4 text-sm">
+              <summary className="cursor-pointer font-medium">验收标准</summary>
+              <ul className="mt-2 list-disc space-y-1 pl-4 text-[#555]">{criteria.map((c, i) => <li key={i}>{c}</li>)}</ul>
+            </details>
+          )}
         </aside>
       )}
     </div>
@@ -467,6 +679,11 @@ function weekStateLabel(week: StudyWeek): string {
   return "";
 }
 
+function deliveryPending(lifeConfig?: Record<string, unknown>) {
+  const delivery = (lifeConfig?.delivery || {}) as { pending?: boolean; enabled?: boolean | null };
+  return Boolean(delivery.pending) && delivery.enabled == null;
+}
+
 function TaskList({
   lifeConfig,
   waiting,
@@ -483,12 +700,12 @@ function TaskList({
   const weeks = Array.isArray(study.weeks) ? study.weeks : [];
   const current = Number(study.current_week || 1);
   return (
-    <div className="max-h-[46%] overflow-y-auto border-b border-[#E6E6E8] p-4">
+    <div className="max-h-[38vh] shrink-0 overflow-y-auto border-b border-[#E6E6E8] p-4">
       <div className="text-sm font-medium text-ink">任务清单</div>
       {!weeks.length ? (
         <p className="mt-2 text-sm leading-relaxed text-[#6E6E6E]">
           {waiting || job.status === "held"
-            ? "确认周数之后才会生成，现在先停在这里。"
+            ? "确认下面这几项之后才会生成，现在先停在这里。"
             : job.status === "failed"
               ? "清单没有生成出来。"
               : "任务清单还在生成。"}
@@ -538,7 +755,6 @@ function AskCard({
   other = "",
   onOther,
   onSubmitOther,
-  onIndifferent,
   disabled,
 }: {
   prompt: string;
@@ -550,7 +766,6 @@ function AskCard({
   other?: string;
   onOther?: (value: string) => void;
   onSubmitOther?: () => void;
-  onIndifferent?: () => void;
   disabled?: boolean;
 }) {
   return (
@@ -582,13 +797,14 @@ function AskCard({
               key={opt.title}
               type="button"
               className="flex min-h-12 w-full items-center gap-3 rounded-xl px-1 py-3 text-left hover:bg-[#F7F7F8]"
+              disabled={disabled}
               onClick={opt.onPick}
             >
               <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[#E0E0E2] text-xs text-[#5C5C5C]">
                 {i + 1}
               </span>
-              <span className="shrink-0 text-sm font-medium text-ink">{opt.title}</span>
-              {opt.recommended ? <span className="shrink-0 rounded-full bg-[#F3F3F4] px-2 py-0.5 text-xs text-[#5C5C5C]">推荐</span> : null}
+              <span className="min-w-0 break-words text-sm font-medium text-ink">{opt.title}</span>
+              {opt.recommended ? <span className="shrink-0 rounded-full bg-[#E9F5EE] px-2 py-0.5 text-xs text-[#1F7A4D]">推荐</span> : null}
               {opt.detail ? <span className="min-w-0 flex-1 truncate text-sm text-[#6E6E6E]">{opt.detail}</span> : null}
             </button>
           ))}
@@ -596,7 +812,7 @@ function AskCard({
       ) : null}
       {onSubmitOther ? (
         <form
-          className="mt-1 flex min-h-12 items-center gap-3 rounded-xl px-1 py-3"
+          className="mt-1 flex min-h-12 items-center gap-3 rounded-xl px-1 py-3 focus-within:ring-1 focus-within:ring-[#1F7A4D]"
           onSubmit={(e) => {
             e.preventDefault();
             onSubmitOther();
@@ -613,21 +829,17 @@ function AskCard({
           <input
             value={other}
             disabled={disabled}
-            writingsuggestions="false"
+            aria-label="其他，自定义答案"
             placeholder="输入其他答案"
-            className="plain-input h-10 w-56 max-w-[14rem] shrink-0 border-0 bg-transparent text-sm text-ink shadow-none outline-none ring-0 placeholder:text-[#8A8A8A] focus:border-0 focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0 disabled:opacity-50"
+            className="plain-input h-10 min-w-0 flex-1 border-0 bg-transparent text-sm text-ink shadow-none outline-none ring-0 placeholder:text-[#8A8A8A] focus:border-0 focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0 disabled:opacity-50"
             onChange={(e) => onOther?.(e.target.value)}
           />
           <button
-            type="button"
-            disabled={disabled}
+            type="submit"
+            disabled={disabled || !other.trim()}
             className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-[#F3F3F4] px-3 text-sm text-ink hover:bg-[#EAEAEB] disabled:opacity-50"
-            onClick={onIndifferent}
           >
-            无偏好
-            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
-              <path d="M4 6.5 8 10.5 12 6.5" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
+            确认
           </button>
         </form>
       ) : null}

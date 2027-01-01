@@ -25,6 +25,7 @@ export default function GoalDetailPage() {
   const router = useRouter();
   const [goal, setGoal] = useState<Goal | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState("");
   const [busy, setBusy] = useState(false);
 
   const reload = async () => {
@@ -32,19 +33,24 @@ export default function GoalDetailPage() {
     try {
       const g = await api.getGoal(params.id);
       setGoal(g);
-    } catch {
-      setGoal(null);
+      setLoadError("");
+    } catch (err) {
+      setLoadError((err as Error).message || "无法加载任务，请检查连接。");
     }
   };
 
   useEffect(() => {
     void reload();
-    const t = setInterval(() => void reload(), 5000);
+    const t = setInterval(() => { if (!document.hidden) void reload(); }, 15000);
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [params.id]);
 
-  if (!goal) return <Card>正在加载…</Card>;
+  const retry = loadError && <div role="alert" className="flex items-center gap-3 text-sm text-ink/80">
+    <span>{loadError}</span>
+    <button className="shrink-0 underline" onClick={() => void reload()}>重新加载</button>
+  </div>;
+  if (!goal || goal.id !== params.id) return <Card>{retry || "正在加载…"}</Card>;
 
   const questions = goal.clarifying_questions || [];
   const needsAnswer = goal.status === "WAITING_USER" && questions.length > 0;
@@ -131,9 +137,14 @@ export default function GoalDetailPage() {
 
   return (
     <div className="flex w-full flex-col gap-3">
+      {retry}
       {message ? <p className="text-sm text-ink/80">{message}</p> : null}
       <GoalChat
+        key={goal.id}
         goalId={goal.id}
+        criteria={goal.acceptance_criteria}
+        background={goal.background}
+        deadline={goal.deadline}
         goalKind={goal.kind}
         goalTitle={displayTitle}
         questions={questions}
@@ -160,7 +171,7 @@ export default function GoalDetailPage() {
             .catch((e) => setMessage(String((e as Error).message || e)))
             .finally(() => setBusy(false));
         }}
-        onRefresh={() => void reload()}
+        onRefresh={reload}
       />
     </div>
   );

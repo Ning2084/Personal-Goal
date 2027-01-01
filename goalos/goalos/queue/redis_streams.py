@@ -10,6 +10,7 @@ log = logging.getLogger("goalos.queue")
 
 STREAM_TASK_READY = "goalos:queue:task_ready"
 STREAM_TASK_RETRY = "goalos:queue:task_retry"
+STREAM_GROUP = "goalos-workers"
 KEY_LEASE = "goalos:task:{task_id}:lease"
 KEY_CANCEL = "goalos:task:{task_id}:cancel"
 KEY_RUN_EVENTS = "goalos:run:{run_id}:events"
@@ -59,6 +60,42 @@ class RedisQueue:
             return False
         client.xadd(stream, {"task_id": task_id, "goal_id": goal_id})
         return True
+
+    def ensure_group(self, stream: str) -> None:
+        client = self.connect()
+        if not client:
+            return
+        try:
+            client.xgroup_create(stream, STREAM_GROUP, id="0", mkstream=True)
+        except Exception as exc:  # noqa: BLE001
+            if "BUSYGROUP" not in str(exc):
+                log.warning("xgroup_create %s failed: %s", stream, exc)
+
+    def claim_tasks(self, stream: str, consumer: str, count: int = 5) -> list[dict[str, Any]]:
+        """消费者组拉取新消息。没有 Redis 时返回空列表。"""
+        client = self.connect()
+        if not client:
+            return []
+        self.ensure_group(stream)
+        try:
+            rows = client.xreadgroup(STREAM_GROUP, consumer, {stream: ">"}, count=count, block=1)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("xreadgroup %s failed: %s", stream, exc)
+            return []
+        out: list[dict[str, Any]] = []
+        for _stream, messages in rows or []:
+            for msg_id, fields in messages:
+                out.append({"id": msg_id, "stream": stream, **fields})
+        return out
+
+    def ack_task(self, stream: str, message_id: str) -> None:
+        client = self.connect()
+        if not client or not message_id:
+            return
+        try:
+            client.xack(stream, STREAM_GROUP, message_id)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("xack %s failed: %s", message_id, exc)
 
     def read_tasks(self, stream: str = STREAM_TASK_READY, count: int = 5, block_ms: int = 1000) -> list[dict[str, Any]]:
         client = self.connect()

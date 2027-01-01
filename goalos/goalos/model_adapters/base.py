@@ -106,11 +106,13 @@ class ModelAdapter(ABC):
     async def complete_json(self, system: str, user: str) -> dict[str, Any]:
         raise NotImplementedError
 
-    async def parse_goal(self, text: str) -> GoalParsed:
+    async def parse_goal(self, text: str, *, kind: str = "", known: dict[str, Any] | None = None) -> GoalParsed:
+        from goalos.life_goals.interrupts import intake_prompt
+
         data = await self.complete_json(
             (
                 "You extract structured personal goals. "
-                "Return ONE JSON object with exactly these keys: "
+                "Return ONE JSON object including the following keys and the additional facts and items when requested: "
                 "title (string), description (string), deadline (string|null), "
                 "weekly_hours (number|null), current_level (object), "
                 "deliverables (string[]), constraints (string[]), "
@@ -119,13 +121,18 @@ class ModelAdapter(ABC):
                 "Use Chinese for user-facing string values when the input is Chinese. "
                 "clarifying_questions: only ask if critical fields are missing "
                 "(deadline/weekly hours/scope); max 3; otherwise return []. "
-                "Do not wrap in markdown. Do not add extra keys."
+                "Do not wrap in markdown." + (intake_prompt(kind, known) if kind else "")
             ),
             text,
         )
         # DeepSeek 等模型偶发用 goal/timeframe 等别名，做轻量归一化
         if "title" not in data and isinstance(data.get("goal"), str):
             data["title"] = data["goal"]
+        if kind and (not isinstance(data.get("title"), str) or not data["title"].strip()):
+            data["title"] = text.strip()[:36]
+        for field in ("items", "facts", "current_level", "deliverables", "constraints", "acceptance_criteria", "clarifying_questions"):
+            if data.get(field) is None:
+                data.pop(field, None)
         if "description" not in data or not data.get("description"):
             data["description"] = text.strip()
         if data.get("weekly_hours") is None:
@@ -142,6 +149,9 @@ class ModelAdapter(ABC):
             "Optional keys: task_id, tool_name, arguments (object), expected_outcome, "
             "risk_level (low|medium|high|critical), requires_approval (boolean), "
             "success_criteria (string[]), agent_name. "
+            "When essential details are missing, use tool_name=request_user_input, action_type=tool_call. "
+            "arguments.items must contain {key,question,options:[{value},{value}]} with 2 different options per question. "
+            "Use preference keys from the task and ask only for missing information. "
             "If no real tasks exist, prefer action_type=REPLAN. "
             "If waiting for approvals, prefer PAUSE_GOAL. "
             "Prefer executing existing READY tasks via tool_name + task_id. "
@@ -413,6 +423,45 @@ class DeepSeekAdapter(ModelAdapter):
 
         self._ds = get_deepseek_client()
         self.model = self._ds.model
+
+    async def parse_goal(self, text: str, *, kind: str = "", known=None) -> GoalParsed:
+        if not kind:
+            return await super().parse_goal(text)
+        from goalos.life_goals.harness import decide
+        return await decide(self._ds, kind, text, known)
+
+    async def decide_action(self, context: dict[str, Any]) -> AgentAction:
+        from goalos.life_goals.harness import ASK, input_tool
+        from goalos.observability.execution import ModelError
+
+        kind = context["goal"].get("kind") or ""
+        choices = [name for name in _ACTION_TYPES if name != "REQUEST_USER_INPUT"]
+        step = {"type": "function", "function": {
+            "name": "execute_step", "description": "执行一个计划步骤或申请相应的工具权限。",
+            "parameters": {"type": "object", "required": ["action_type", "reason"],
+                "additionalProperties": False, "properties": {
+                    "action_type": {"type": "string", "enum": choices},
+                    "reason": {"type": "string", "description": "简短说明这一步的目的"},
+                    "task_id": {"type": "string"}, "tool_name": {"type": "string"},
+                    "arguments": {"type": "object"}, "agent_name": {"type": "string"},
+                    "risk_level": {"type": "string", "enum": [r.value for r in RiskLevel]},
+                    "requires_approval": {"type": "boolean"},
+                }}}}
+        prompt = (
+            "根据任务快照选择一个工具。缺少关键条件时用 request_user_input，一次给出所有必要问题，"
+            "每题提供至少两个具体选项，首项为推荐。已确认的信息不得再问。其他情况用 execute_step。"
+            "没有子任务可 REPLAN，有 READY 子任务优先按 required_tools 执行并带上对应 task_id。"
+            "创建任务需要具体的中文标题。待审批时暂停。完成前运行 RUN_VERIFIER。只能使用已有的任务编号。"
+        )
+        call_id, name, args = await self._ds.select_tool(
+            prompt, json.dumps(context, ensure_ascii=False, default=str)[:12000], [input_tool(kind), step])
+        if name == ASK:
+            return AgentAction(action_type="tool_call", tool_name=ASK, tool_call_id=call_id,
+                               reason="补充执行所需条件", task_id=args.get("task_id") or None,
+                               arguments={"items": args.get("items")})
+        if name != "execute_step" or args.get("action_type") not in choices or args.get("tool_name") == ASK:
+            raise ModelError("invalid agent step")
+        return AgentAction.model_validate({**args, "tool_call_id": call_id, "approval_source": "builtin"})
 
     async def complete_json(self, system: str, user: str) -> dict[str, Any]:
         return await self._ds.complete_json(system, user)

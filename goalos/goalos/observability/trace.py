@@ -100,7 +100,7 @@ class TraceCollector:
 
     def start_trace(self, goal_id: str, run_id: str, agent_name: str) -> str:
         session = self.ensure_session(goal_id)
-        trace_id = f"tr_{uuid4().hex[:10]}"
+        trace_id = uuid4().hex
         session["traces"].append(
             {
                 "trace_id": trace_id,
@@ -123,6 +123,7 @@ class TraceCollector:
             try:
                 obs = self._langfuse.start_observation(
                     name=f"goal:{goal_id}",
+                    trace_context={"trace_id": trace_id},
                     as_type="span",
                     metadata={
                         "run_id": run_id,
@@ -181,13 +182,27 @@ class TraceCollector:
             try:
                 child = parent.start_observation(
                     name=f"{kind}:{name}",
-                    as_type="span",
-                    metadata={"payload": payload or {}, "tokens": tokens, "cost": cost},
+                    as_type="tool" if kind == "tool" else "span",
+                    level="ERROR" if isinstance(payload, dict) and payload.get("ok") is False and not payload.get("needs_approval") else "DEFAULT",
+                    metadata={"tokens": tokens, "cost": cost},
                 )
                 if hasattr(child, "end"):
                     child.end()
             except Exception as exc:  # noqa: BLE001
                 log.debug("langfuse child observation failed: %s", exc)
+
+    def finish(self, trace_id, status, code=None):
+        obs = self._active.pop(trace_id, None)
+        if obs:
+            try:
+                obs.update(output={"status": status}, level="ERROR" if status == "FAILED" else "DEFAULT",
+                           status_message=code)
+                obs.end()
+            except Exception:
+                log.warning("Trace close failed", exc_info=True)
+        span = self._otel_spans.pop(trace_id, None)
+        if span:
+            span.end()
 
     def flush(self) -> None:
         for trace_id, obs in list(self._active.items()):

@@ -1,3 +1,5 @@
+p, agent, request_user_input, call, allow
+p, agent_critical, request_user_input, call, allow
 p, agent, search.web, call, allow
 p, agent, workspace.read, call, allow
 p, agent, workspace.write, call, allow
