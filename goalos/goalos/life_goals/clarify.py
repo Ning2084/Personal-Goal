@@ -23,6 +23,7 @@ FIELD_HINTS: dict[str, str] = {
     "meal_slot": "请确认餐次（午饭/晚饭）与大致时间",
     "goal_text": "请填写目标",
     "week_count": "请填写周数",
+    "language": "请确认主要语言",
 }
 
 # 描述由中文标签拼成，用这些词判断该字段已经写过
@@ -58,10 +59,59 @@ def preference_filled(prefs: dict[str, Any] | None, field: str) -> bool:
     return True
 
 
+def stated_week_count(text: str) -> int | None:
+    """原文里的「8周」是周期。跳过「第1周」这种周次。"""
+    nums: list[int] = []
+    for found in re.finditer(r"(\d+)\s*周", text or ""):
+        prefix = (text or "")[max(0, found.start() - 2) : found.start()]
+        if "第" in prefix:
+            continue
+        count = int(found.group(1))
+        if 2 <= count <= 24:
+            nums.append(count)
+    return nums[-1] if nums else None
+
+
+def stated_language(text: str) -> str | None:
+    low = (text or "").lower()
+    for name, label in (
+        ("typescript", "TypeScript"),
+        ("javascript", "JavaScript"),
+        ("python", "Python"),
+        ("java", "Java"),
+        ("rust", "Rust"),
+        ("golang", "Go"),
+        ("go语言", "Go"),
+    ):
+        if name in low:
+            return label
+    return None
+
+
+def absorb_stated(description: str, prefs: dict[str, Any] | None) -> dict[str, Any]:
+    """把用户已经写明的周期、目标和语言收进偏好，后面不再追问。"""
+    stored = dict(prefs or {})
+    text = (description or "").strip()
+    weeks = stated_week_count(text)
+    if weeks and not stored.get("week_count"):
+        stored["week_count"] = weeks
+    if text and not str(stored.get("goal_text") or "").strip():
+        stored["goal_text"] = text[:80]
+        stored["tech_name"] = stored["goal_text"]
+    lang = stated_language(text)
+    if lang and not str(stored.get("language") or "").strip():
+        stored["language"] = lang
+    return stored
+
+
 def field_already_answered(field: str, *, description: str, prefs: dict[str, Any] | None) -> bool:
     if preference_filled(prefs, field):
         return True
     desc = description or ""
+    if field == "week_count" and stated_week_count(desc):
+        return True
+    if field == "language" and stated_language(desc):
+        return True
     return any(marker in desc for marker in FIELD_MARKERS.get(field, ()))
 
 
@@ -94,12 +144,36 @@ def field_for_question(question: str, value: str = "") -> str | None:
     for field, hint in FIELD_HINTS.items():
         if ask and (ask == hint or hint in ask or ask in hint):
             return field
+    if "关注主题" in ask or "主题" in ask:
+        return "topics"
+    if "影视类型" in ask:
+        return "media_types"
+    if "题材" in ask:
+        return "genres"
+    if "篇幅" in ask:
+        return "length_pref"
+    if "出发" in ask:
+        return "origin"
+    if "抵达" in ask or "目的地" in ask:
+        return "destination"
+    if "地点" in ask or "定位" in ask:
+        return "location"
+    if "餐次" in ask or "午饭" in ask or "晚饭" in ask:
+        return "meal_slot"
+    if "推送周期" in ask or "更新周期" in ask:
+        return "cadence"
+    if "内容语言" in ask:
+        return "content_language"
+    if "地域" in ask:
+        return "region"
     if "周" in ask or re.fullmatch(r"\d+\s*周", (value or "").strip()):
         return "week_count"
     if "人数" in ask or re.fullmatch(r"\d+\s*[人位]", (value or "").strip()):
         return "party_size"
     if "预算" in ask:
         return "budget_cny"
+    if "语言" in ask:
+        return "language"
     if "目标" in ask:
         return "goal_text"
     return None
@@ -123,14 +197,14 @@ def _swap_week_count(text: str, count: str) -> str:
     return f"{base}\n周数：{count}周".strip()
 
 
-def apply_confirmed(prefs: dict[str, Any] | None, description: str, question: str, value: str) -> tuple[dict[str, Any], str]:
+def apply_confirmed(prefs: dict[str, Any] | None, description: str, question: str, value: str, *, key: str | None = None) -> tuple[dict[str, Any], str]:
     """把 interrupt 确认写进生成真正读取的偏好和描述，不用旁白代替。"""
     stored = dict(prefs or {})
     text = description or ""
     raw = (value or "").strip()
     if not raw or raw == "无偏好":
         return stored, text
-    field = field_for_question(question, raw)
+    field = key or field_for_question(question, raw)
     if field == "week_count":
         found = re.search(r"(\d+)", raw)
         if not found:
@@ -162,9 +236,34 @@ def apply_confirmed(prefs: dict[str, Any] | None, description: str, question: st
         stored["goal_text"] = raw
         stored["tech_name"] = raw
         return stored, text
+    if field == "language":
+        stored["language"] = raw
+        if raw.lower() not in text.lower():
+            text = f"{text.rstrip()}\n语言：{raw}".strip()
+        return stored, text
+    if field == "content_language":
+        stored["language"] = raw
+        return stored, text
+    if field == "cadence":
+        stored["cadence"] = {
+            "每周": "weekly",
+            "每两周": "biweekly",
+            "每月": "monthly",
+            "每两月": "bimonthly",
+            "每季度": "quarterly",
+            "每半年": "semiannual",
+            "每天": "daily",
+            "按需": "on_demand",
+            "按这次行程": "event",
+            "工作日午餐": "weekday_lunch",
+        }.get(raw, raw)
+        return stored, text
+    if field == "region":
+        stored["region"] = raw
+        return stored, text
     if field:
         stored[field] = raw
-        label = FIELD_HINTS[field].replace("请填写", "").replace("请选择", "").replace("请确认", "")
+        label = FIELD_HINTS.get(field, question).replace("请填写", "").replace("请选择", "").replace("请确认", "")
         if label and label in text:
             text = re.sub(rf"{re.escape(label)}[:：]?\s*\S+", f"{label}：{raw}", text, count=1)
         else:
@@ -238,7 +337,7 @@ def recommend_for(question: str, corpus: str) -> dict[str, Any]:
 def clear_satisfied_questions(goal: Any) -> bool:
     """已填写的必填项不再留在待补充列表里。有变更返回 True。"""
     questions = list(getattr(goal, "clarifying_questions", None) or [])
-    if not questions:
+    if not questions or (getattr(goal, "life_config", None) or {}).get("interrupts_ready"):
         return False
     cfg = getattr(goal, "life_config", None) or {}
     prefs = cfg.get("preferences") if isinstance(cfg, dict) else None

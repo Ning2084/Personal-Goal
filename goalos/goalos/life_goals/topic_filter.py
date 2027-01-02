@@ -98,6 +98,11 @@ TOPIC_KEYWORDS: dict[str, tuple[str, ...]] = {
 
 # 主题专属列表页（提高命中率，避免首页娱乐噪声占满候选）
 TOPIC_LISTING_URLS: dict[str, tuple[tuple[str, str], ...]] = {
+    "AI": (
+        ("新浪科技", "https://tech.sina.com.cn/"),
+        ("新华网科技", "https://www.news.cn/tech/"),
+        ("中国新闻网科技", "https://www.chinanews.com.cn/tech/"),
+    ),
     "粮食安全": (
         ("农业农村部新闻", "https://www.moa.gov.cn/xw/"),
         ("农业农村部最新发布", "https://www.moa.gov.cn/xw/zxfb/"),
@@ -220,6 +225,7 @@ UNCERTAIN_CLAIM_MARKERS = (
 
 def topic_parts(topics: str) -> list[str]:
     raw = (topics or "").strip()
+    raw = re.sub(r"(?:人工智能|大模型|(?<![a-z])AI(?![a-z]))(?:产业|行业|领域|技术)?", "AI", raw, flags=re.I)
     return [p.strip() for p in re.split(r"[、,，/\|]+", raw) if p.strip()]
 
 

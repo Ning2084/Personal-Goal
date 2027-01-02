@@ -18,7 +18,11 @@ export function Nav() {
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const router = useRouter();
-  const { user, ready, logout } = useAuth();
+  const { user: accountUser, ready, logout } = useAuth();
+  // The auth effect may finish before this Suspense boundary hydrates.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
+  const user = mounted && ready ? accountUser : null;
   const hide = pathname === "/login" || pathname === "/register";
   const [unread, setUnread] = useState(0);
   const [goals, setGoals] = useState<Goal[]>([]);
@@ -55,6 +59,7 @@ export function Nav() {
     loadUnread();
     loadGoals();
     const t = setInterval(() => {
+      if (document.hidden) return;
       loadUnread();
       loadGoals();
     }, 20000);

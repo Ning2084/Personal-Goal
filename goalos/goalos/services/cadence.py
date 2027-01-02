@@ -71,7 +71,10 @@ def resolve_cadence(goal: GoalRow) -> str:
 
 
 def cadence_interval(cadence: str) -> timedelta | None:
-    sec = CADENCE_SECONDS.get(str(cadence).lower())
+    custom = re.fullmatch(r"每(\d{1,3})(天|周|个月)", str(cadence))
+    if custom and int(custom[1]):
+        return timedelta(days=int(custom[1]) * {"天": 1, "周": 7, "个月": 30}[custom[2]])
+    sec = 86400 if cadence == "daily" else CADENCE_SECONDS.get(str(cadence).lower())
     if sec is None:
         return None
     return timedelta(seconds=sec)
@@ -232,6 +235,8 @@ def due_period_windows(
     now: datetime | None = None,
     max_n: int = MAX_CATCHUP_WINDOWS,
 ) -> list[PeriodWindow]:
+    if getattr(goal, "kind", "") in {"learn_tech", "dining_reco", "trip_plan"}:
+        return []
     cadence = resolve_cadence(goal)
     interval = cadence_interval(cadence)
     if interval is None or interval.total_seconds() <= 0:

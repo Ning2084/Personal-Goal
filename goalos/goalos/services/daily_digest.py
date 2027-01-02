@@ -68,7 +68,7 @@ async def tick_daily_digests(session: AsyncSession, *, now: datetime | None = No
                     select(LifeResultRow).where(
                         LifeResultRow.user_id == user.id,
                         LifeResultRow.created_at >= start,
-                        LifeResultRow.kind != "daily_digest",
+                        LifeResultRow.kind.notin_(("daily_digest", "email_only")),
                     )
                 )
             ).scalars().all()

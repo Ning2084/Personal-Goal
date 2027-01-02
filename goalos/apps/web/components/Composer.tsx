@@ -8,7 +8,7 @@ import { APPROVAL_MODES, isApprovalMode, type ApprovalModeId } from "@/lib/appro
 type Props = {
   value: string;
   onChange: (value: string) => void;
-  onSubmit: (value: string) => void;
+  onSubmit: (value: string, marker: QuickMarker | null) => void;
   disabled?: boolean;
   placeholder?: string;
   onNeedLogin?: () => void;
@@ -16,9 +16,30 @@ type Props = {
 };
 
 const QUICK = [
-  { id: "goal", label: "目标", text: "帮我建立一个长期目标：", chip: "bg-[#FDE7F1] text-[#E24B8A]" },
-  { id: "plan", label: "计划", text: "把这个目标拆成可执行的计划。", chip: "bg-[#E7F3EC] text-[#3C8F68]" },
-];
+  { id: "goal", label: "目标", chip: "bg-[#FDE7F1] text-[#E24B8A]" },
+  { id: "plan", label: "计划", chip: "bg-[#E7F3EC] text-[#3C8F68]" },
+] as const;
+
+export type QuickMarker = (typeof QUICK)[number]["id"];
+
+/** 旧版本把标记写成了用户正文的第一行。展示时拆开，不再当成用户输入。 */
+const MARKER_LEADS: Record<QuickMarker, string> = {
+  goal: "帮我建立一个长期目标：",
+  plan: "把这个目标拆成可执行的计划。",
+};
+
+export function markerView(id: string | null | undefined): { label: string; chip: string } | null {
+  const item = QUICK.find((entry) => entry.id === id);
+  return item ? { label: item.label, chip: item.chip } : null;
+}
+
+export function splitMarkerLead(content: string): { marker: QuickMarker | null; label: string | null; chip: string | null; text: string } {
+  const lines = content.split("\n");
+  const lead = lines[0]?.trim() || "";
+  const item = QUICK.find((entry) => MARKER_LEADS[entry.id] === lead);
+  if (!item || lines.length < 2) return { marker: null, label: null, chip: null, text: content };
+  return { marker: item.id, label: item.label, chip: item.chip, text: lines.slice(1).join("\n").trim() };
+}
 
 export function Composer({ value, onChange, onSubmit, disabled, placeholder, onNeedLogin, onStop }: Props) {
   const { user, refreshMe } = useAuth();
@@ -49,10 +70,10 @@ export function Composer({ value, onChange, onSubmit, disabled, placeholder, onN
 
   function submit(raw: string) {
     if (gate()) return;
-    const lead = QUICK.find((item) => item.id === picked)?.text;
-    const text = [lead, raw.trim()].filter(Boolean).join("\n");
+    const text = raw.trim();
     if (!text || disabled) return;
-    onSubmit(text);
+    const marker = QUICK.find((item) => item.id === picked)?.id ?? null;
+    onSubmit(text, marker);
     setPicked(null);
   }
 
@@ -192,7 +213,7 @@ export function Composer({ value, onChange, onSubmit, disabled, placeholder, onN
 
   const current = APPROVAL_MODES.find((m) => m.id === mode) || APPROVAL_MODES[0];
   const sending = Boolean(disabled);
-  const canSend = !sending && (Boolean(value.trim()) || Boolean(picked));
+  const canSend = !sending && Boolean(value.trim());
   const active = QUICK.find((item) => item.id === picked) || null;
 
   return (
@@ -317,10 +338,19 @@ export function Composer({ value, onChange, onSubmit, disabled, placeholder, onN
             )}
           </div>
           {active && (
-            <span className={`ml-1 inline-flex items-center gap-1 rounded-md px-2 py-1 text-sm ${active.chip}`}>
+            <button
+              type="button"
+              className={`ml-1 inline-flex items-center gap-1 rounded-md px-2 py-1 text-sm ${active.chip}`}
+              aria-label={`取消${active.label}标记`}
+              title="取消标记"
+              onClick={() => setPicked(null)}
+            >
               <QuickIcon id={active.id} />
               {active.label}
-            </span>
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
+                <path d="M4 4l8 8M12 4l-8 8" strokeLinecap="round" />
+              </svg>
+            </button>
           )}
         </div>
         <div className="flex items-center gap-1">

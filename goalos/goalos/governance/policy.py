@@ -27,16 +27,17 @@ class PolicyEngine:
         self.registry = registry
 
     def _resolve_tool(self, action: AgentAction) -> str | None:
-        tool_name = action.tool_name or action.action_type
+        at = getattr(action.action_type, "value", action.action_type)
+        tool_name = action.tool_name or at
         if isinstance(tool_name, str) and tool_name.startswith("EXECUTE_"):
             tool_name = "sandbox.exec"
-        if str(action.action_type) == "EXECUTE_SANDBOX":
+        if at == "EXECUTE_SANDBOX":
             tool_name = "sandbox.exec"
-        if str(action.action_type) == "WRITE_WORKSPACE":
+        if at == "WRITE_WORKSPACE":
             tool_name = "workspace.write"
-        if str(action.action_type) == "CREATE_ARTIFACT":
+        if at == "CREATE_ARTIFACT":
             tool_name = "artifact.create"
-        if str(action.action_type) == "SEARCH":
+        if at == "SEARCH":
             tool_name = "search.web"
         return str(tool_name) if tool_name else None
 

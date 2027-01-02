@@ -133,3 +133,25 @@ def test_parse_events():
     )
     assert len(events) == 1
     assert events[0].title == "A"
+
+
+def test_window_excludes_old_sources_and_extracts_evidence():
+    import httpx
+    from goalos.life_goals.news_pipeline import within_window
+    from goalos.life_goals.link_verify import article_excerpt
+
+    window = "2026-12-25 至 2027-01-01"
+    assert not within_window("https://example.org/2026-12-24/doc.shtml", window)
+    assert within_window("https://example.org/20270101/doc.shtml", window)
+    assert not within_window("https://example.org/2027/01/02/doc.shtml", window)
+    text = "这是可用于核对新闻事实的正文段落。" * 3
+    resp = httpx.Response(200, html=f"<script><p>bad</p></script><p>{text}</p>")
+    assert article_excerpt(resp) == text
+
+
+def test_regional_scope_keeps_cross_border_news():
+    from goalos.life_goals.news_pipeline import region_matches
+
+    assert not region_matches("韩国出口数据公布", "中国")
+    assert region_matches("韩国企业在华投资", "中国")
+    assert region_matches("韩国出口数据公布", "全球")

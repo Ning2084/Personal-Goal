@@ -97,10 +97,11 @@ class Settings(BaseSettings):
     temporal_namespace: str = "default"
     temporal_task_queue: str = "goalos-tasks"
 
-    # 验收栈：MCP（默认内置 stdio echo server）
+    # 验收栈：MCP（echo + 生活目标工具）
     mcp_enabled: bool = True
     mcp_servers: list[str] = [
         f"stdio://{Path(ROOT / 'goalos' / 'mcp_servers' / 'echo_server.py').as_posix()}",
+        f"stdio://{Path(ROOT / 'goalos' / 'mcp_servers' / 'life_tools.py').as_posix()}",
     ]
 
     casbin_model_path: Path = ROOT / "infra" / "casbin" / "model.conf"
@@ -161,9 +162,16 @@ settings = Settings()
 settings.workspace_root.mkdir(parents=True, exist_ok=True)
 (ROOT / "data").mkdir(parents=True, exist_ok=True)
 
-# MCP echo 用 python 解释器启动更稳妥
-_echo = ROOT / "goalos" / "mcp_servers" / "echo_server.py"
-if _echo.exists() and settings.mcp_servers and "echo_server.py" in settings.mcp_servers[0]:
-    import sys
+# stdio 脚本用当前解释器启动，避免 PATH 上没有 python
+import sys
 
-    settings.mcp_servers = [f"stdio://{sys.executable} {_echo.as_posix()}"]
+def _stdio_command(spec: str) -> str:
+    if not spec.startswith("stdio://"):
+        return spec
+    command = spec[len("stdio://"):].strip()
+    if command.endswith(".py") and " " not in command:
+        return f"stdio://{sys.executable} {command}"
+    return spec
+
+
+settings.mcp_servers = [_stdio_command(spec) for spec in settings.mcp_servers]

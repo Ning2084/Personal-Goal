@@ -9,10 +9,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from goalos.db.models import ApprovalRow, ChatMessageRow, EventRow, GoalRow, LifeResultRow, MemoryRow, TaskRow
+from goalos.db.models import ApprovalRow, ChatMessageRow, EventRow, GoalRow, LifeResultRow, TaskRow
 from goalos.life_goals.catalog import get_profile
 from goalos.llm.deepseek import get_deepseek_client, require_deepseek_configured
 from goalos.schemas.enums import ApprovalStatus, GoalKind, GoalStatus
+from goalos.observability.quality import record_context, track_request
+from goalos.observability.execution import ModelError, stage, trace_id, operation, steps, record_usage
 
 
 async def list_messages(session: AsyncSession, goal_id: str, limit: int = 200) -> list[ChatMessageRow]:
@@ -147,7 +149,7 @@ async def _load_inbox_rows(session: AsyncSession, goal_id: str, *, limit: int = 
         (
             await session.execute(
                 select(LifeResultRow)
-                .where(LifeResultRow.goal_id == goal_id)
+                .where(LifeResultRow.goal_id == goal_id, LifeResultRow.kind != "email_only")
                 .order_by(LifeResultRow.created_at.desc())
                 .limit(limit)
             )
@@ -321,25 +323,33 @@ def _bind_session(row: ChatMessageRow, session_id: str | None) -> None:
 
 
 async def _stream_completion(client: Any, messages: list[dict[str, str]], *, temperature: float, max_tokens: int):
-    resp = await client.client.chat.completions.create(
-        model=client.model,
-        messages=messages,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        stream=True,
-    )
-    async for chunk in resp:
-        choice = chunk.choices[0] if chunk.choices else None
-        delta = getattr(getattr(choice, "delta", None), "content", None) if choice else None
-        if delta:
-            yield str(delta)
+    with operation("model.chat", "正在生成回复", kind="generation", model=client.model) as out:
+        resp = await client.client.chat.completions.create(
+            model=client.model, messages=messages, temperature=temperature, max_tokens=max_tokens,
+            stream=True, stream_options={"include_usage": True}, extra_body={"thinking": {"type": "disabled"}},
+        )
+        completed = False
+        async with resp:
+            async for chunk in resp:
+                record_usage(out, chunk)
+                if not chunk.choices:
+                    continue
+                choice = chunk.choices[0]
+                if choice.finish_reason == "stop":
+                    completed = True
+                if choice.delta.content:
+                    yield choice.delta.content
+        if not completed:
+            raise ModelError("incomplete stream")
 
 
 async def _hold_for_required(goal: GoalRow) -> None:
     """必要信息还没确认时停下推进，等用户选完再继续。"""
     goal.status = GoalStatus.WAITING_USER.value
     cfg = dict(goal.life_config or {})
-    cfg["study_job"] = {"status": "held", "reason": "waiting for required fields"}
+    cfg.pop("execution_error", None)
+    if goal.kind == "learn_tech":
+        cfg["study_job"] = {"status": "held", "reason": "waiting for required fields"}
     temporal = dict(cfg.get("temporal") or {})
     wid = temporal.get("workflow_id")
     if wid:
@@ -375,6 +385,22 @@ async def _drop_placeholder_reply(session: AsyncSession, goal_id: str) -> None:
     await session.flush()
 
 
+_MARKER_LEADS = {
+    "goal": "帮我建立一个长期目标：",
+    "plan": "把这个目标拆成可执行的计划。",
+}
+
+
+def _without_marker_lead(text: str) -> str:
+    """标记只作标签，不留在用户原文里。"""
+    raw = text or ""
+    head, sep, rest = raw.partition("\n")
+    if sep and head.strip() in _MARKER_LEADS.values():
+        return rest.strip()
+    return raw.strip()
+
+
+@track_request
 async def chat(
     session: AsyncSession,
     goal: GoalRow,
@@ -383,6 +409,8 @@ async def chat(
     on_delta: Any = None,
     confirm: str | None = None,
     confirm_question: str | None = None,
+    marker: str | None = None,
+    answers: list[dict[str, str]] | None = None,
 ) -> ChatMessageRow:
     require_deepseek_configured()
     kind_raw = goal.kind or (goal.life_config or {}).get("kind") or GoalKind.NEWS_BRIEF.value
@@ -399,50 +427,134 @@ async def chat(
     from goalos.life_goals.clarify import holds_generation
 
     confirmed = (confirm or "").strip()
-    if not confirmed:
-        user_row = ChatMessageRow(goal_id=goal.id, role="user", content=user_text.strip())
+    clean_text = _without_marker_lead(user_text)
+    delivery = (goal.life_config or {}).get("delivery") or {}
+    if delivery.get("pending") and not confirmed and not answers:
+        from goalos.life_goals.delivery import configure_delivery
+        decision = clean_text.strip("。！! ").lower()
+        if decision not in {"启动", "不启动", "是", "好", "好的", "是的", "开启", "需要", "yes", "否", "不", "不需要", "不用", "no"}:
+            raise ValueError("请先回答是否推送，或在下方选择发送渠道")
+        yes = decision not in {"不启动", "否", "不", "不需要", "不用", "no"}
+        configure_delivery(goal, yes)
+        await session.commit()
+        return ChatMessageRow(id=trace_id(), created_at=datetime.now(timezone.utc), goal_id=goal.id,
+                              role="assistant", content="", metadata_json={"kind": "delivery", "stage": goal.life_config["delivery"]["stage"]})
+    if not confirmed and not answers and goal.clarifying_questions:
+        # 普通文本也只能回答当前问题，首轮原始请求不能误作答案。
+        previous = await list_messages(session, goal.id, limit=1)
+        if previous and user_text.strip() != (goal.description or "").strip():
+            confirmed = clean_text.strip()
+            confirm_question = goal.clarifying_questions[0]
+    previous_error = (goal.life_config or {}).get("execution_error")
+    retry_document = bool(previous_error and not (goal.life_config or {}).get("document") and not goal.clarifying_questions)
+    if not confirmed and not answers and not retry_document:
+        meta: dict[str, Any] = {}
+        if marker in _MARKER_LEADS:
+            meta["marker"] = marker
+        elif user_text.strip() != clean_text:
+            for key, lead in _MARKER_LEADS.items():
+                if user_text.strip().startswith(lead):
+                    meta["marker"] = key
+                    break
+        user_row = ChatMessageRow(goal_id=goal.id, role="user", content=clean_text or user_text.strip(), metadata_json=meta)
         _bind_session(user_row, session_id)
         session.add(user_row)
         await session.flush()
 
     history = await list_messages(session, goal.id, limit=40)
-    if confirmed:
+    pairs: list[tuple[str, str]] = []
+    if answers:
+        pairs = [(str(item.get("question") or ""), str(item.get("value") or "")) for item in answers]
+    elif confirmed:
+        pairs = [(confirm_question or "", confirmed)]
+    if pairs or confirmed:
         await _drop_placeholder_reply(session, goal.id)
-        if confirmed != "无偏好":
-            from goalos.life_goals.clarify import apply_confirmed
+        if pairs:
+            from goalos.life_goals.interrupts import apply_interrupt_answers
 
-            cfg = dict(goal.life_config or {})
-            stored = dict(cfg.get("preferences") or {})
-            stored, desc = apply_confirmed(stored, goal.description or "", confirm_question or "", confirmed)
-            cfg["preferences"] = stored
-            goal.life_config = cfg
-            goal.description = desc
-            flag_modified(goal, "life_config")
+            await session.refresh(goal, with_for_update=True)
+            with operation("request_user_input.resume", "记录已确认的条件") as result:
+                apply_interrupt_answers(goal, pairs)
+                from goalos.memory.layers import remember_preferences
+                await remember_preferences(session, goal)
+                result["remaining"] = len(goal.clarifying_questions)
+                if not goal.clarifying_questions:
+                    for task in (await session.execute(select(TaskRow).where(
+                        TaskRow.goal_id == goal.id, TaskRow.status == "WAITING_USER"
+                    ))).scalars():
+                        task.status = "READY"
             await session.flush()
-        goal.clarifying_questions = []
-        flag_modified(goal, "clarifying_questions")
-        if goal.status == GoalStatus.WAITING_USER.value:
-            goal.status = GoalStatus.DRAFT.value
         history = await list_messages(session, goal.id, limit=40)
-    elif holds_generation(list(goal.clarifying_questions or [])):
+    if (goal.kind or "") in {"news_brief", "media_reco", "novel_reco", "trip_plan", "dining_reco", "learn_tech"} and not (goal.life_config or {}).get("interrupts_ready"):
+        from goalos.life_goals.interrupts import ensure_learn_interrupts
+
+        await ensure_learn_interrupts(goal, get_deepseek_client())
+        await session.flush()
+    cfg = dict(goal.life_config or {})
+    if (not is_project and cfg.get("document") and not pairs and not goal.clarifying_questions
+            and not cfg.get("pending_revision") and "收件箱" not in clean_text):
+        from goalos.life_goals.harness import decide, dispatch
+
+        decision = await decide(get_deepseek_client(), goal.kind, clean_text, cfg.get("preferences"), revision=True)
+        if decision.tool_name != "answer_chat" and goal.kind == "learn_tech" and int(decision.preferences.get("week_count") or 0) < (cfg.get("study") or {}).get("current_week", 1):
+            raise ValueError("新周期不能短于已推进到的周次")
+        if decision.tool_name != "answer_chat":
+            dispatch(goal, decision, revision=clean_text)
+            goal.life_config = {**goal.life_config, "intake_steps": steps(), "intake_trace": trace_id()}
+    if holds_generation(list(goal.clarifying_questions or [])):
         from goalos.life_goals.clarify import recommend_for
 
-        await _hold_for_required(goal)
+        with operation("request_user_input.wait", "等待你确认下一项"):
+            await _hold_for_required(goal)
         question = str(goal.clarifying_questions[0])
-        option = recommend_for(question, f"{goal.description or ''}\n{user_text}")
+        stored_options = []
+        for item in (goal.life_config or {}).get("interrupts") or []:
+            if item.get("question") == question and item.get("options"):
+                stored_options = list(item["options"])
+                break
+        option = stored_options[0] if stored_options else recommend_for(question, f"{_without_marker_lead(goal.description or '')}\n{clean_text}")
         held = ChatMessageRow(
             goal_id=goal.id,
             role="assistant",
-            content=question,
-            metadata_json={"kind": "param_interrupt", "question": question, "options": [option]},
+            content="",
+            metadata_json={"kind": "param_interrupt", "question": question, "options": stored_options or [option]},
         )
         _bind_session(held, session_id)
-        session.add(held)
+        held.id = "interrupt_" + goal.id
+        held.metadata_json = {**held.metadata_json, "trace_id": trace_id()}
+        held.created_at = datetime.now(timezone.utc)
         await session.commit()
-        await session.refresh(held)
         return held
+    if pairs:
+        # 最后一项已经写入。后面的清单生成若失败，不能把这一项滚回去再问一次。
+        await session.commit()
     kind_key_early = str(kind_raw or "").lower()
-    if (not confirmed) and (not is_project) and _is_life_task(kind_key_early) and _should_collect_official(history, user_text):
+    client = get_deepseek_client()
+    cfg = dict(goal.life_config or {})
+    revision = cfg.get("pending_revision", "")
+    if not is_project and _is_life_task(kind_key_early) and (pairs or not cfg.get("document") or revision):
+        from goalos.services.task_document import generate_document
+        from goalos.life_goals.delivery import plan_copy
+        if revision:
+            if cfg.get("auto_title") and cfg.get("pending_title"):
+                goal.title = cfg["pending_title"]
+            copy = plan_copy(goal)
+            if copy and cfg.get("delivery"):
+                cfg["delivery"] = {**cfg["delivery"], "ask": copy[0], "summary": copy[1]}
+                goal.life_config = cfg
+        with operation("task.compose", "根据已确认的条件编排内容", kind="chain") as result:
+            reply = await generate_document(session, goal, client, revision=revision)
+            news = (goal.life_config or {}).get("last_news_pipeline") or {}
+            if kind_key_early == "news_brief" and news.get("passed") == 0:
+                result["limited"] = "no_verified_news"
+                result["summary"] = "仅提供来源索引" if news.get("article_candidates") else "未找到可核验的来源"
+            else:
+                result["summary"] = f"已生成 {len(reply)} 字"
+        stage("生成文档")
+        if on_delta:
+            await on_delta(reply)
+        return await save_reply(session, goal, reply, client, session_id, on_delta, user_text, document=True)
+    if "收件箱" in clean_text and (not confirmed) and (not is_project) and _is_life_task(kind_key_early) and _should_collect_official(history, clean_text):
         official = await _collect_official_produce(session, goal, kind_key_early, history)
         if official is not None:
             _bind_session(official, session_id)
@@ -450,20 +562,22 @@ async def chat(
             await session.refresh(official)
             return official
 
-    mem_rows = (
-        await session.execute(
-            select(MemoryRow)
-            .where(MemoryRow.goal_id == goal.id)
-            .order_by(MemoryRow.created_at.desc())
-            .limit(8)
+    from goalos.memory.layers import RECALL_LAYERS, note_working
+    from goalos.memory.service import MemoryService
+    await note_working(session, goal, clean_text)
+    with operation("memory.search", "查找任务相关记忆", kind="retriever") as result:
+        candidates = await MemoryService(session).search(
+            goal.id, clean_text, layers=list(RECALL_LAYERS), limit=12, namespace=ns,
         )
-    ).scalars().all()
-    if ns:
-        mem_rows = [m for m in mem_rows if not m.namespace or m.namespace == ns][:8]
+        candidates = [m for m in candidates if m.source != "life_goal_bootstrap"]
+        result["summary"] = f"选取 {min(len(candidates), 5)} 条"
+    mem_rows = candidates[:5]
+    record_context(clean_text, [m.content[:200] for m in candidates])
+    stage("记忆检索")
     mem_lines = "\n".join(f"- {m.content[:200]}" for m in mem_rows) or "（暂无记忆）"
 
     prefs = (goal.life_config or {}).get("preferences") or {}
-    region = str(prefs.get("region") or "中国")
+    region = str(prefs.get("region") or "未确认")
     topics = prefs.get("topics")
     if isinstance(topics, list):
         topics_s = "、".join(str(x) for x in topics if x and x != "其他") or "（未设）"
@@ -485,10 +599,11 @@ async def chat(
             f"任务标题：{goal.title}\n"
             f"任务默认偏好（仅当用户没另外指定时使用）：地域={region}；主题={topics_s}；偏好={prefs}\n"
             f"语气：{tone}\n"
-            f"任务描述：{(goal.description or '')[:800]}\n"
+            f"任务描述：{_without_marker_lead(goal.description or '')[:800]}\n"
+            f"当前文档：{((goal.life_config or {}).get('document') or {}).get('body', '')[:6000]}\n"
             f"相关记忆：\n{mem_lines}\n\n"
             f"===== 已出刊内容（仅供参考，不是回答范围）=====\n{inbox_blob}\n=====\n\n"
-            "硬性规则：\n"
+            "不复述用户确认项，不向用户提问确认或询问订阅。\n硬性规则：\n"
             "1. 用户本轮要求优先。对方指定了新的国家、题材、年份、数量、地点或日期时，必须按这个要求直接给出结果。\n"
             f"2. 本类写法：{shape}\n"
             "3. 禁止回复「收件箱未覆盖」「无法据此」「没有可用信息所以不能推荐」。收件箱没有，就按本轮要求新写。\n"
@@ -541,7 +656,7 @@ async def chat(
             f"你是 GoalOS 任务助手，绑定在用户的大任务上，支持长期对话与细化调整建议。\n"
             f"任务类型={kind_raw}；标题={goal.title}\n"
             f"语气约束：{tone}\n"
-            f"任务描述：{goal.description[:1500]}\n"
+            f"任务描述：{_without_marker_lead(goal.description)[:1500]}\n"
             f"当前进度={goal.progress}；状态={goal.status}\n"
             f"子任务列表：\n{task_lines}\n"
             f"相关记忆：\n{mem_lines}\n"
@@ -554,15 +669,6 @@ async def chat(
             "对话历史已持久保存在本任务下，关闭电脑后仍可继续。"
         )
 
-    if confirmed and confirmed != "无偏好":
-        week = (goal.life_config or {}).get("preferences", {}).get("week_count")
-        fact = f"{week}周" if week else confirmed
-        system += (
-            f"\n任务数据里已经写上的确认值是「{fact}」。"
-            "正文必须使用这个值：周数、人数、地点、预算若与它冲突，以它为准。"
-            "不要只在开头提一句，计划的长度和称呼都要按它写。"
-        )
-
     if is_project:
         current = session_names.get(session_id or "", "当前会话")
         system += (
@@ -573,26 +679,14 @@ async def chat(
     messages_for_model: list[dict[str, str]] = [{"role": "system", "content": system}]
     for m in history[-30:]:
         if m.role in ("user", "assistant"):
-            text = m.content[:4000]
+            text = _without_marker_lead(m.content)[:4000]
             if is_project and session_id:
                 origin = str((m.metadata_json or {}).get("session_id") or "")
                 if origin and origin != session_id:
                     text = f"（来自会话「{session_names.get(origin, '其他会话')}」）{text}"
             messages_for_model.append({"role": m.role, "content": text})
 
-    if confirmed and confirmed != "无偏好":
-        from goalos.life_goals.clarify import bind_request
-
-        for index in range(len(messages_for_model) - 1, 0, -1):
-            if messages_for_model[index]["role"] != "user":
-                continue
-            messages_for_model[index] = {
-                "role": "user",
-                "content": bind_request(messages_for_model[index]["content"], confirm_question or "", confirmed),
-            }
-            break
-
-    client = get_deepseek_client()
+    stage("模型生成")
     parts: list[str] = []
     async for piece in _stream_completion(client, messages_for_model, temperature=0.35, max_tokens=2048):
         parts.append(piece)
@@ -609,12 +703,8 @@ async def chat(
         reply = (resp.choices[0].message.content or "").strip()
         if reply and on_delta is not None:
             await on_delta(reply)
-    reply = reply or _EMPTY_REPLY
-    if confirmed and confirmed != "无偏好":
-        from goalos.life_goals.clarify import reply_uses_confirmed
-
-        if not reply_uses_confirmed(reply, confirm_question or "", confirmed):
-            raise RuntimeError(f"生成正文没有写入已确认的「{confirmed}」")
+    if not reply:
+        raise RuntimeError("模型没有返回正文，请重试")
     if _is_life_task(kind_key) and (_looks_like_agent_jargon(reply) or _looks_like_inbox_refusal(reply)):
         retry = await client.client.chat.completions.create(
             model=client.model,
@@ -633,7 +723,18 @@ async def chat(
         if retried and not _looks_like_inbox_refusal(retried):
             reply = retried
 
-    asst_meta: dict[str, Any] = {"model": client.model, "provider": "deepseek"}
+    return await save_reply(session, goal, reply, client, session_id, on_delta, user_text, document=False)
+
+
+async def save_reply(session, goal, reply, client, session_id, on_delta, user_text, *, document):
+    from goalos.life_goals.delivery import offer_delivery
+
+    if (goal.life_config or {}).get("execution_error") or (goal.life_config or {}).get("pending_revision"):
+        goal.life_config = {k:v for k,v in goal.life_config.items() if k not in ("execution_error", "pending_revision", "pending_title")}
+    if document:
+        offer_delivery(goal)
+    stage("保存回复")
+    asst_meta: dict[str, Any] = {"model": client.model, "provider": "deepseek", "trace_id": trace_id()}
     if session_id:
         asst_meta["session_id"] = session_id
     asst = ChatMessageRow(
@@ -651,6 +752,9 @@ async def chat(
             payload={"chars": len(user_text)},
         )
     )
+    with operation("document.save" if document else "chat.save", "同步任务文档" if document else "保存回复"):
+        await session.flush()
+    asst.metadata_json = {**asst_meta, "steps": steps()}
     await session.commit()
     await session.refresh(asst)
     return asst

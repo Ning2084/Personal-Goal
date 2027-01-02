@@ -50,6 +50,8 @@ class TaskStatus(str, Enum):
 
 
 class RunStatus(str, Enum):
+    WAITING_USER = "WAITING_USER"
+    PAUSED = "PAUSED"
     PENDING = "PENDING"
     RUNNING = "RUNNING"
     WAITING_APPROVAL = "WAITING_APPROVAL"

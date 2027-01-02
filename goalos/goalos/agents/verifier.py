@@ -6,6 +6,34 @@ from goalos.schemas.enums import TaskStatus
 from goalos.schemas.models import VerificationResult
 
 
+def verify_life_publication(kind: str, body: str, meta: dict[str, Any] | None = None) -> VerificationResult:
+    """出刊前放行。探活结果是证据，这里决定这期能不能进收件箱。"""
+    meta = meta or {}
+    text = (body or "").strip()
+    issues: list[str] = []
+    if kind == "news_brief" and "passed" in meta:
+        passed = int(meta.get("passed") or 0)
+        if not text or "未找到可核验" in text:
+            issues.append("没有可投递的核验结果")
+        elif passed <= 0 and "未完成交叉核验" not in text:
+            issues.append("新闻没有探活通过的来源")
+    elif kind == "learn_tech":
+        if "周" not in text:
+            issues.append("学习清单缺少周次")
+    elif kind != "news_brief" and len(text) < 40:
+        issues.append("产出过短")
+    ok = not issues
+    return VerificationResult(
+        passed=ok,
+        score=1.0 if ok else 0.0,
+        criteria_results=[{"criterion": kind, "passed": ok}],
+        missing_deliverables=[],
+        evidence_coverage=1.0 if ok else 0.0,
+        issues=issues,
+        summary="passed" if ok else "verification failed: " + "; ".join(issues),
+    )
+
+
 class VerificationAgent:
     """Goal completion gate — Goal cannot complete unless verifier returns passed."""
 

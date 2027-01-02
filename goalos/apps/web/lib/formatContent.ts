@@ -36,7 +36,8 @@ export function longGoalTitle(goal: {
   const study = cfg.study as { title?: string } | undefined;
   const prefs = (cfg.preferences || {}) as Record<string, unknown>;
   const weeks = Number(prefs.week_count || 0);
-  const count = weeks >= 2 ? weeks : 8;
+  if (!weeks) return String(prefs.title_phrase || prefs.goal_text || goal.title);
+  const count = weeks;
   const phrase = String(prefs.title_phrase || "").trim().replace(/^[（(]+|[)）]+$/g, "");
   if (phrase) return `${count}周${phrase}`;
   const stored = (study?.title || goal.title || "").replace(/^(\d+周)\s*[（(]\s*(.+?)\s*[)）]\s*$/, "$1$2");

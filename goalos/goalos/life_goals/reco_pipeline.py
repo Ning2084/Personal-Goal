@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import logging
 from typing import Any
 
@@ -193,7 +195,13 @@ async def run_reco_pipeline(
 ) -> tuple[str, str, dict[str, Any]]:
     kind = goal.kind or "media_reco"
     profile = get_profile(kind)
-    prefs = _prefs(goal)
+    prefs = dict(_prefs(goal))
+    if not prefs.get("reco_count") and kind in {"media_reco", "novel_reco"}:
+        # Enforce explicit counts even when the tool omitted this optional fact.
+        count = re.search(r"(?<![\d一二三四五六七八九十])(\d{1,2}|[一二两三四五六七八九十])\s*[部本]", goal.description or "")
+        if count:
+            value = count[1].replace("两", "二")
+            prefs["reco_count"] = int(value) if value.isdecimal() else "〇一二三四五六七八九十".index(value)
     shape = _KIND_SHAPE.get(kind, "按任务描述给出可执行建议。")
     quota = reco_quota_line(kind, prefs)
     item_fields = '{"name":"名称","why":"理由","note":"补充","rank":1}' if quota else '{"name":"名称","why":"理由","note":"补充"}'
@@ -202,6 +210,8 @@ async def run_reco_pipeline(
         f"语气：{profile.tone_prompt}\n"
         "只输出一个 JSON 对象，不要 Markdown 围栏。\n"
         "简体中文。禁止「尚无」「不清楚」「不知道」等空转表述；写已整理好的参考内容。\n"
+        "直接给推荐，不复述确认项、不提问也不讨论推送。每项写清与用户具体偏好的关联、一处取舍和适合的场景。影视注明年份，小说注明作者及篇幅，避免剧透。"
+        "必须使用确有其作的正式中文名称。无法确定片名、年份、作者的作品直接略去。不得改写片名或写“以平台为准”。同一作品去重，优先推荐上期没出现过的内容。不虚构评分、榜单或上线状态。\n"
         f"{shape}\n"
         + (f"{quota}\n" if quota else "")
         + "JSON 结构：\n"
@@ -212,13 +222,19 @@ async def run_reco_pipeline(
         f"任务标题：{goal.title}\n"
         f"任务描述：{(goal.description or '')[:1200]}\n"
         f"用户偏好：{prefs}\n"
+        f"上期作品：{[i.get('title') for i in (goal.life_config.get('last_reco_pipeline') or {}).get('items', [])]}\n"
         f"时间参考：{window_label or day_span or '本期'}\n"
         "请生成本期可直接放进收件箱的内容。"
     )
-    data = await client.complete_json(system, user, temperature=0.4, max_tokens=4096)
+    data = await client.complete_json(system, user, temperature=0.2, max_tokens=4800)
     payload = data if isinstance(data, dict) else {}
-    payload = cap_reco_payload(payload, reco_result_limit(kind, prefs))
-    summary, body = _format_body(payload)
+    from goalos.observability.execution import operation, ModelError
+    with operation("recommendation.format", "核对清单并整理推荐理由") as result:
+        payload = cap_reco_payload(payload, reco_result_limit(kind, prefs))
+        if not any(item.get("name") for section in payload.get("sections") or [] if isinstance(section, dict)
+                   for item in section.get("items") or [] if isinstance(item, dict)):
+            raise ModelError("empty recommendation")
+        summary, body = _format_body(payload)
     items: list[dict[str, Any]] = []
     for section in payload.get("sections") or []:
         if not isinstance(section, dict):

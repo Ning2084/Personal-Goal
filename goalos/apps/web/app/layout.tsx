@@ -1,3 +1,4 @@
+import { Suspense } from "react";
 import type { Metadata } from "next";
 import { Familjen_Grotesk } from "next/font/google";
 import "./globals.css";
@@ -26,7 +27,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <body className={`${sans.variable} font-sans antialiased`}>
         <AuthProvider>
           <AuthUnauthorizedBridge />
-          <Nav />
+          <Suspense fallback={null}><Nav /></Suspense>
           <AppMain>
             <RequireAuth>{children}</RequireAuth>
           </AppMain>

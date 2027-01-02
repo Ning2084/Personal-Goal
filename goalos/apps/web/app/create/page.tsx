@@ -3,6 +3,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { api, type LifeGoalKind } from "@/lib/api";
+import { ExecutionTrail } from "@/components/ExecutionTrail";
+import { createTask, runChatInBackground, type Step } from "@/lib/backgroundChat";
 import { HourDateTimeField } from "@/components/HourDateTimeField";
 import { LocationField } from "@/components/LocationField";
 import { BackMark, tactileClass } from "@/components/BackLink";
@@ -282,6 +284,7 @@ export default function CreatePage() {
   const [values, setValues] = useState<FormValues>({});
   const [showOptional, setShowOptional] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [steps,setSteps] = useState<Step[]>([]);
   const [error, setError] = useState<string | null>(null);
   const router = useRouter();
 
@@ -356,7 +359,9 @@ export default function CreatePage() {
         preferences,
         cadence: typeof values.cadence === "string" ? values.cadence : selected.default_cadence,
       };
-      const goal = await api.createGoal(description, selected.title_zh, selected.kind, life_config);
+      setSteps([]);
+      const goal = await createTask(description, selected.kind, new AbortController(), setSteps, life_config);
+      void runChatInBackground(goal.id, description).catch(() => undefined);
       router.push(`/goals/${goal.id}`);
     } catch (e) {
       setError(String((e as Error).message || e));
@@ -477,6 +482,7 @@ export default function CreatePage() {
       {error && <p className="text-sm text-amber">{error}</p>}
 
       <div className="flex flex-wrap gap-3">
+        {busy && <ExecutionTrail steps={steps} running/>}
         <Button disabled={busy} onClick={() => void onCreate()}>
           {busy ? "创建中…" : "创建任务"}
         </Button>

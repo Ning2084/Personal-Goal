@@ -89,8 +89,9 @@ services:
       context: .
       dockerfile: infra/docker/Dockerfile
     ports:
-      - "8000:8000"
+      - "${GOALOS_API_PORT:-8000}:${GOALOS_API_PORT:-8000}"
     environment:
+      GOALOS_API_PORT: ${GOALOS_API_PORT:-8000}
       GOALOS_DATABASE_URL: postgresql+psycopg://goalos:goalos@postgres:5432/goalos
       GOALOS_REDIS_URL: redis://redis:6379/0
       GOALOS_REDIS_ENABLED: "true"
@@ -100,7 +101,7 @@ services:
       GOALOS_LANGFUSE_ENABLED: "true"
       GOALOS_LANGFUSE_HOST: http://langfuse:3000
       GOALOS_AUTH_REQUIRED: "false"
-      GOALOS_CORS_ORIGINS: '["http://localhost:3000","http://127.0.0.1:3000","*"]'
+      GOALOS_CORS_ORIGINS: '["http://localhost:${GOALOS_WEB_PORT:-3000}","http://127.0.0.1:${GOALOS_WEB_PORT:-3000}","*"]'
     volumes:
       - ./data:/app/data
       - ./workspaces:/app/workspaces
@@ -168,9 +169,10 @@ services:
       context: ./apps/web
       dockerfile: Dockerfile
     ports:
-      - "3000:3000"
+      - "${GOALOS_WEB_PORT:-3000}:${GOALOS_WEB_PORT:-3000}"
     environment:
-      NEXT_PUBLIC_API_BASE: http://127.0.0.1:8000
+      PORT: ${GOALOS_WEB_PORT:-3000}
+      NEXT_PUBLIC_API_BASE: http://127.0.0.1:${GOALOS_API_PORT:-8000}
     depends_on:
       - api
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import asyncio
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import select
@@ -73,6 +74,20 @@ class AgentRuntime:
                 junk.status = TaskStatus.SKIPPED.value
                 junk.result_summary = "自动跳过无效占位任务"
 
+        prior = (
+            await self.session.execute(
+                select(RunRow).where(RunRow.goal_id == goal_id).order_by(RunRow.created_at.desc())
+            )
+        ).scalars().first()
+        resumed_from = None
+        if prior and prior.checkpoint:
+            resumed_from = {
+                "run_id": prior.id,
+                "status": prior.status,
+                "step": prior.checkpoint.get("step"),
+                "trace_id": prior.checkpoint.get("trace_id"),
+            }
+
         goal.status = GoalStatus.ACTIVE.value
         run = RunRow(goal_id=goal_id, status=RunStatus.RUNNING.value, agent_name="goal_manager", steps=[])
         self.session.add(run)
@@ -80,6 +95,39 @@ class AgentRuntime:
 
         traces = get_traces()
         trace_id = traces.start_trace(goal_id, run.id, "goal_manager")
+        run_id = run.id
+        run.checkpoint = {"trace_id": trace_id, "resumed_from": resumed_from}
+        await self.session.commit()
+        try:
+            async with asyncio.timeout(240):
+                result = await self._steps(goal, run, trace_id, max_steps)
+            traces.finish(trace_id, run.status)
+            return result
+        except (Exception, asyncio.CancelledError) as exc:
+            from goalos.observability.execution import public_error
+            code, error = public_error(exc)
+            traces.finish(trace_id, "CANCELLED" if code == "cancelled" else "FAILED", code)
+            await self.session.rollback()
+            current = await self.session.get(GoalRow, goal_id)
+            failed = await self.session.get(RunRow, run_id)
+            if failed:
+                failed.status = "CANCELLED" if code == "cancelled" else "FAILED"
+                failed.error = error
+            if current and current.status in {"ACTIVE", "VERIFYING"}:
+                current.status = "PAUSED" if code == "cancelled" else "FAILED"
+                current.open_items = [error]
+            for task in (await self.session.execute(select(TaskRow).where(
+                TaskRow.goal_id == goal_id, TaskRow.lease_owner == run_id, TaskRow.status == "RUNNING"
+            ))).scalars():
+                task.status, task.result_summary = "FAILED", error
+                task.lease_owner = task.lease_expires_at = None
+            await self.session.commit()
+            from goalos.queue.redis_streams import STREAM_TASK_RETRY, redis_queue
+            redis_queue.enqueue_task(goal_id, goal_id, stream=STREAM_TASK_RETRY)
+            raise
+
+    async def _steps(self, goal, run, trace_id, max_steps):
+        goal_id = goal.id
         max_steps = max_steps or settings.max_loop_steps
         steps: list[dict[str, Any]] = []
 
@@ -115,7 +163,28 @@ class AgentRuntime:
             step_record = await self._handle_action(goal, run, action, trace_id)
             steps.append(step_record)
             run.steps = list(steps)
-            run.checkpoint = {"step": step_idx, "action": action.model_dump(), "at": datetime.now(timezone.utc).isoformat()}
+            run.checkpoint = {
+                "trace_id": trace_id,
+                "step": step_idx,
+                "action": action.model_dump(),
+                "at": datetime.now(timezone.utc).isoformat(),
+                "resumed_from": (run.checkpoint or {}).get("resumed_from"),
+            }
+            await self.session.commit()
+            goal = await self.session.get(GoalRow, goal_id)
+            run = await self.session.get(RunRow, run.id)
+            if not goal or not run:
+                break
+            result = step_record.get("result")
+            if isinstance(result, dict) and result.get("ok") is False and not step_record.get("pause"):
+                run.status, run.error = "FAILED", "工具调用失败，请检查工具状态和权限。"
+                goal.status, goal.open_items = "FAILED", [run.error]
+                if action.task_id:
+                    failed = await self.session.get(TaskRow, action.task_id)
+                    if failed and failed.goal_id == goal.id:
+                        failed.status, failed.result_summary = "FAILED", run.error
+                        failed.lease_owner = failed.lease_expires_at = None
+                break
             await self.session.flush()
 
             if step_record.get("pause"):
@@ -139,7 +208,15 @@ class AgentRuntime:
             goal.progress = round(done / max(1, len(real)), 3) if real else goal.progress
 
         if run.status == RunStatus.RUNNING.value:
-            run.status = RunStatus.SUCCEEDED.value if goal.status == GoalStatus.COMPLETED.value else RunStatus.SUCCEEDED.value
+            if goal.status == "COMPLETED":
+                run.status = "SUCCEEDED"
+            elif goal.status in {"WAITING_APPROVAL", "WAITING_USER", "PAUSED"}:
+                run.status = goal.status
+            elif goal.status == "ACTIVE" and steps and steps[-1].get("soft"):
+                run.status = "PAUSED"
+            else:
+                run.status, run.error = "FAILED", "本轮已达到执行上限，尚未通过验收。"
+                goal.status, goal.open_items = "BLOCKED", [run.error]
         await self.session.commit()
         return {
             "goal_id": goal_id,
@@ -201,7 +278,7 @@ class AgentRuntime:
         return await self.run_goal(goal_id)
 
     async def _handle_action(self, goal: GoalRow, run: RunRow, action: AgentAction, trace_id: str) -> dict[str, Any]:
-        at = str(action.action_type)
+        at = getattr(action.action_type, "value", action.action_type)
         mem = MemoryService(self.session)
 
         if at == "REPLAN" or at == ActionType.REPLAN.value:
@@ -228,10 +305,7 @@ class AgentRuntime:
             return {"state": "IDLE", "action": at, "pause": True, "soft": True}
 
         if at == "REQUEST_USER_INPUT":
-            goal.status = GoalStatus.WAITING_USER.value
-            q = action.arguments.get("question") or action.reason
-            goal.clarifying_questions = list(goal.clarifying_questions or []) + [q]
-            return {"state": "PAUSE", "action": at, "pause": True, "question": q}
+            action = action.model_copy(update={"tool_name": "request_user_input"})
 
         if at == "RUN_VERIFIER" or at == ActionType.RUN_VERIFIER.value:
             goal.status = GoalStatus.VERIFYING.value
@@ -300,10 +374,12 @@ class AgentRuntime:
         # tool-bearing actions
         if action.task_id:
             task = await self.session.get(TaskRow, action.task_id)
-            if task and task.status in (TaskStatus.PENDING.value, TaskStatus.READY.value):
+            if not task or task.goal_id != goal.id:
+                raise ValueError("子任务不存在或不属于当前目标")
+            if task.status in (TaskStatus.PENDING.value, TaskStatus.READY.value):
                 task.status = TaskStatus.RUNNING.value
                 task.lease_owner = run.id
-                task.lease_expires_at = utcnow()
+                task.lease_expires_at = utcnow() + timedelta(minutes=5)
 
         if action.task_id and (action.approval_source or "builtin") != "chat":
             linked = await self.session.get(TaskRow, action.task_id)
@@ -315,7 +391,16 @@ class AgentRuntime:
             run_id=run.id,
             authorization_scope=list(goal.authorization_scope or []),
         )
+        if action.task_id and task and task.goal_id == goal.id and task.required_tools and not result.get("needs_approval"):
+            self.session.add(EventRow(goal_id=goal.id, kind="tool_eval", message="planned tool",
+                payload={"trace_id": trace_id, "correct": action.tool_name in task.required_tools}))
         get_traces().add_span(goal.id, trace_id, "tool", str(action.tool_name or at), result)
+
+        if result.get("waiting_user"):
+            if action.task_id and task:
+                task.status = "WAITING_USER"
+                task.lease_owner = task.lease_expires_at = None
+            return {"state":"WAITING_USER", "action": at, "pause":True, "result": result}
 
         if result.get("needs_approval"):
             goal.status = GoalStatus.WAITING_APPROVAL.value
@@ -327,18 +412,18 @@ class AgentRuntime:
             return {"state": "WAIT_APPROVAL", "action": at, "pause": True, "result": result}
 
         # auto-complete research tasks after search
-        if result.get("ok") and action.task_id and str(action.action_type) in ("SEARCH", "CREATE_ARTIFACT"):
+        if result.get("ok") and action.task_id and at in ("SEARCH", "CREATE_ARTIFACT"):
             task = await self.session.get(TaskRow, action.task_id)
-            if task and str(action.action_type) == "SEARCH":
+            if task and at == "SEARCH":
                 task.status = TaskStatus.SUCCEEDED.value
                 task.result_summary = "Research completed with citations"
-            if task and str(action.action_type) == "CREATE_ARTIFACT" and "architecture" in str(action.arguments.get("name", "")).lower():
+            if task and at == "CREATE_ARTIFACT" and "architecture" in str(action.arguments.get("name", "")).lower():
                 # leave sandbox task for later; mark implementation partially
                 if task.required_agent == "executor" and "Loop" in task.title:
                     task.status = TaskStatus.SUCCEEDED.value
                     task.result_summary = "Architecture and loop design artifact created"
 
-        if result.get("ok") and str(action.action_type) == "UPDATE_TASK":
+        if result.get("ok") and at == "UPDATE_TASK":
             pass
 
         await mem.write(
@@ -423,6 +508,7 @@ class AgentRuntime:
                     "title": t.title,
                     "status": t.status,
                     "required_agent": t.required_agent,
+                    "required_tools": t.required_tools,
                     "acceptance_criteria": t.acceptance_criteria,
                 }
                 for t in tasks

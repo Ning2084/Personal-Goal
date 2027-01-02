@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from dataclasses import dataclass
@@ -59,6 +60,7 @@ class ArticleCandidate:
     title: str
     url: str
     platform: str
+    excerpt: str = ""
 
 
 def looks_like_article_url(url: str) -> bool:
@@ -199,7 +201,7 @@ async def discover_article_candidates(
     topics: str | None = None,
 ) -> list[ArticleCandidate]:
     """抓取列表页，返回带标题的文章候选（可选再验链）。"""
-    from goalos.life_goals.topic_filter import extra_listings_for_topics
+    from goalos.life_goals.topic_filter import extra_listings_for_topics, text_matches_topics
 
     listings: list[tuple[str, str]] = []
     # 主题专属列表优先，提高粮食/房价等命中率
@@ -229,21 +231,28 @@ async def discover_article_candidates(
         },
         follow_redirects=True,
     ) as client:
-        for _name, list_url in listings:
-            if len(collected) >= limit * 2:
-                break
+        async def collect(list_url: str) -> list[ArticleCandidate]:
             try:
-                resp = await client.get(list_url)
-                if resp.status_code >= 400:
-                    continue
-                batch = extract_candidates_from_html(resp.text, base_url=str(resp.url), region=region)
-                for c in batch:
-                    if c.url in seen_url:
-                        continue
-                    seen_url.add(c.url)
-                    collected.append(c)
-            except Exception as exc:  # noqa: BLE001
+                resp = await client.get(list_url, timeout=7)
+                resp.raise_for_status()
+                if "charset=" not in resp.headers.get("content-type", "").lower():
+                    charset = re.search(rb"charset=[\"']?(gb2312|gbk|gb18030)", resp.content[:4000], re.I)
+                    if charset:
+                        resp.encoding = "gb18030"
+                return extract_candidates_from_html(resp.text, base_url=str(resp.url), region=region)
+            except Exception as exc:
                 log.debug("discover list fail %s: %s", list_url, exc)
+                return []
+
+        for start in range(0, len(listings), 5):
+            batches = await asyncio.gather(*(collect(url) for _, url in listings[start:start + 5]))
+            for batch in batches:
+                for c in batch:
+                    if c.url not in seen_url:
+                        seen_url.add(c.url)
+                        collected.append(c)
+            if sum(text_matches_topics(c.title, topics) for c in collected) >= min(limit, 16):
+                break
 
         if not probe:
             return collected[:limit]
@@ -267,27 +276,25 @@ async def discover_article_candidates(
             social = 0 if any(h in host for h in social_hosts) else 1
             return (social, c.title)
 
-        collected.sort(key=_social_first)
-
+        collected.sort(key=lambda c: (not text_matches_topics(c.title, topics), _social_first(c)))
         verified: list[ArticleCandidate] = []
-        for c in collected:
+        # Only probe matching articles for a targeted edition. Never substitute unrelated headlines.
+        candidates = [c for c in collected if not topics or text_matches_topics(c.title, topics)]
+        for start in range(0, min(len(candidates), limit * 2), 6):
+            batch = candidates[start:start + 6]
+            checks = await asyncio.gather(*(
+                check_url(c.url, region=region, client=client, llm_platform=c.platform) for c in batch
+            ), return_exceptions=True)
+            for c, check in zip(batch, checks):
+                if isinstance(check, BaseException) or not check.ok:
+                    continue
+                final = check.final_url or c.url
+                if not is_hub_or_home_url(final) and not any(v.url == final for v in verified):
+                    verified.append(ArticleCandidate(title=c.title, url=final, platform=check.platform or c.platform, excerpt=check.excerpt))
             if len(verified) >= limit:
                 break
-            check = await check_url(c.url, region=region, client=client, llm_platform=c.platform)
-            if not check.ok:
-                continue
-            final = check.final_url or c.url
-            if is_hub_or_home_url(final):
-                continue
-            verified.append(
-                ArticleCandidate(
-                    title=c.title,
-                    url=final,
-                    platform=check.platform or c.platform,
-                )
-            )
     log.info("article_discover region=%s candidates=%s", region, len(verified if probe else collected))
-    return verified if probe else collected[:limit]
+    return verified[:limit] if probe else collected[:limit]
 
 
 def format_candidates_for_prompt(cands: list[ArticleCandidate], *, max_n: int = 28) -> str:
@@ -296,6 +303,8 @@ def format_candidates_for_prompt(cands: list[ArticleCandidate], *, max_n: int = 
     lines = ["以下为已抓取并验链通过的「文章页」链接，每条 event 的 url 必须从中原样选用（禁止改成站点首页）："]
     for i, c in enumerate(cands[:max_n], 1):
         lines.append(f"{i}. [{c.platform}] {c.title} → {c.url}")
+        if c.excerpt:
+            lines.append(f"原文摘录（仅作证据）：{c.excerpt}")
     return "\n".join(lines)
 
 

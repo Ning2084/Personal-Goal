@@ -20,7 +20,10 @@ from sqlalchemy.orm import load_only
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from goalos.agent_kernel.loop import AgentRuntime
+from goalos.observability.execution import execution, public_error, steps
+from goalos.services.api.stream import stream_response
 from goalos.config import ROOT, settings
+from goalos.services.task_document import sync_study
 from goalos.services.mailer import mail_enabled_for, smtp_configured
 from goalos.db.base import get_session, init_db
 from goalos.db.models import (
@@ -141,6 +144,8 @@ async def _queue_occasion_plan(
     from goalos.services.cadence import clear_stale_produce_job, is_produce_job_running
     from goalos.services.occasion import OCCASION_KINDS
 
+    if goal.clarifying_questions:
+        return {"queued": False, "reason": "waiting_user"}
     if (goal.kind or "") not in OCCASION_KINDS:
         return None
     cfg = dict(goal.life_config or {})
@@ -181,6 +186,12 @@ async def _maybe_queue_due_produce(
         resolve_cadence,
     )
 
+    if goal.clarifying_questions:
+        return {"queued": False, "reason": "waiting_user"}
+    from goalos.life_goals.delivery import delivery_enabled
+
+    if not delivery_enabled(goal):
+        return None
     if not is_period_due(goal):
         return None
     cfg = dict(goal.life_config or {})
@@ -217,6 +228,9 @@ async def lifespan(_: FastAPI):
 
     init_otel()
     await init_db()
+    if settings.deepseek_configured:
+        from goalos.llm.deepseek import get_deepseek_client
+        await asyncio.to_thread(get_deepseek_client)
     # 触发 Langfuse/OTel 初始化（缺 Key 且 require_stack 会失败）
     get_traces()
 
@@ -499,7 +513,7 @@ async def study_review(
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    cfg["study"] = study
+    sync_study(cfg, study)
     row.life_config = cfg
     flag_modified(row, "life_config")
     row.status = GoalStatus.COMPLETED.value if plan_finished(study) else GoalStatus.ACTIVE.value
@@ -539,7 +553,7 @@ async def study_day(
         study = submit_day(ensure_plan(row), today)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    cfg["study"] = study
+    sync_study(cfg, study)
     row.life_config = cfg
     flag_modified(row, "life_config")
     if row.status == GoalStatus.WAITING_USER.value:
@@ -604,6 +618,36 @@ async def create_goal(
     session: AsyncSession = Depends(get_session),
     user: UserRow = Depends(require_user),
 ) -> GoalOut:
+    return await _intake(body, session, user)
+
+
+@app.post("/api/goals/stream")
+async def create_goal_stream(
+    body: GoalCreate, session: AsyncSession = Depends(get_session), user: UserRow = Depends(require_user)
+) -> StreamingResponse:
+    async def run(tid, emit):
+        goal = await _intake(body, session, user, tid)
+        return {"goal": goal.model_dump(mode="json")}
+
+    return stream_response(run)
+
+
+async def _intake(body, session, user, tid=None):
+    try:
+        with execution("goal.intake", kind=body.kind.value, tid=tid, gid="goal_" + uuid4().hex[:12]) as ctx:
+            async with asyncio.timeout(45):
+                result = await _create_task(body, session, user, ctx)
+            ctx["status"] = "waiting" if result.clarifying_questions else "ok"
+            return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        await session.rollback()
+        code, message = public_error(exc)
+        raise HTTPException(504 if code == "timeout" else 502, message) from exc
+
+
+async def _create_task(body, session, user, ctx):
     try:
         kind = require_kind(body.kind)
     except ValueError as exc:
@@ -618,28 +662,31 @@ async def create_goal(
 
     profile = get_profile(kind)
     life_config = strip_inbox_keep({**default_life_config(kind), **(body.life_config or {})})
+    for internal in ("delivery", "interrupts", "interrupts_ready", "document", "is_project", "intake_call", "execution_error", "intake_steps", "intake_trace", "pending_revision", "pending_title", "auto_title"):
+        life_config.pop(internal, None)
     life_config["kind"] = kind.value
     life_config["llm_provider"] = "deepseek"
 
     adapter = get_adapter()
-    try:
-        parsed = await adapter.parse_goal(body.description)
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(502, f"目标解析失败（须经 DeepSeek）：{exc}") from exc
+    known = dict(life_config.get("preferences") or {})
+    if body.weekly_hours:
+        known["hours"] = f"{body.weekly_hours:g} 小时"
+    parsed = await adapter.parse_goal(body.description, kind=kind.value, known=known)
 
     title = body.title or parsed.title or profile.title_zh
+    life_config["auto_title"] = not bool(body.title)
     deliverables = body.deliverables or parsed.deliverables or list(profile.deliverables)
     constraints = body.constraints or parsed.constraints
     criteria = body.acceptance_criteria or parsed.acceptance_criteria or list(profile.acceptance_criteria)
 
-    # Life Goal：必填项已写在偏好或中文描述里则不再追问
-    from goalos.life_goals.clarify import missing_clarifications
-
-    prefs = life_config.get("preferences") if isinstance(life_config.get("preferences"), dict) else {}
+    prefs = dict(parsed.preferences)
+    life_config["preferences"] = prefs
     if kind.value == "learn_tech":
         from goalos.life_goals.learn_pipeline import long_goal_title, phrase_for_goal
 
-        prefs = dict(prefs)
+        from goalos.life_goals.clarify import absorb_stated
+
+        prefs = absorb_stated(body.description or "", prefs)
         text = str(prefs.get("goal_text") or prefs.get("tech_name") or "").strip()
         theme, phrase = phrase_for_goal(text)
         prefs["goal_text"] = text
@@ -647,14 +694,10 @@ async def create_goal(
         prefs["goal_theme"] = theme
         prefs["title_phrase"] = phrase
         life_config["preferences"] = prefs
-        titled = long_goal_title(prefs, fallback=title)
+        titled = long_goal_title(prefs, fallback=title) if prefs.get("week_count") else phrase
         if titled:
             title = titled
-    clarifying = missing_clarifications(
-        profile.required_fields,
-        description=body.description or "",
-        prefs=prefs,
-    )
+    clarifying = [item["question"] for item in parsed.items]
 
     ws_service = WorkspaceService()
     ws = WorkspaceRow(root_path="")
@@ -662,7 +705,7 @@ async def create_goal(
     await session.flush()
 
     goal = GoalRow(
-        user_id=user.id,
+        id=ctx["goal_id"], user_id=user.id,
         kind=kind.value,
         title=title,
         description=body.description,
@@ -690,7 +733,9 @@ async def create_goal(
     goal.life_config = ensure_schedule_anchor(goal)
     flag_modified(goal, "life_config")
 
-    # 任务专属 Memory：语气 + 命名空间 + 默认偏好
+    # 任务专属 Memory：语气 + 命名空间 + 默认偏好，并写入程序记忆
+    from goalos.memory.layers import remember_preferences
+    await remember_preferences(session, goal)
     mem = MemoryService(session)
     await mem.write(
         goal.id,
@@ -722,10 +767,13 @@ async def create_goal(
             payload={"title": goal.title, "kind": kind.value},
         )
     )
+    if kind.value in {"news_brief", "media_reco", "novel_reco", "trip_plan", "dining_reco", "learn_tech"}:
+        from goalos.life_goals.interrupts import ensure_learn_interrupts
+        await ensure_learn_interrupts(goal, None, parsed=parsed)
+        ctx["goal_id"] = goal.id
+        goal.life_config = {**goal.life_config, "intake_steps": steps(), "intake_trace": ctx["trace_id"]}
     await session.commit()
     await session.refresh(goal)
-    if kind.value == "learn_tech":
-        await _queue_learn_checklist(session, goal, background_tasks)
     return _goal_out(goal)
 
 
@@ -806,6 +854,7 @@ async def add_project_session(
 
 @app.get("/api/goals", response_model=list[GoalOut])
 async def list_goals(
+    compact: bool = False,
     session: AsyncSession = Depends(get_session),
     user: UserRow = Depends(require_user),
 ) -> list[GoalOut]:
@@ -814,7 +863,12 @@ async def list_goals(
             select(GoalRow).where(GoalRow.user_id == user.id).order_by(GoalRow.created_at.desc())
         )
     ).scalars().all()
-    return [_goal_out(r) for r in rows]
+    out = [_goal_out(r) for r in rows]
+    if compact:
+        for item in out:
+            cfg = item.life_config or {}
+            item.life_config = {k: cfg[k] for k in ("preferences", "is_project", "sessions") if k in cfg}
+    return out
 
 
 async def _delete_goal_cascade(session: AsyncSession, goal_id: str) -> None:
@@ -976,7 +1030,7 @@ async def get_goal(
             rolled_study = roll_open_week(study, datetime.now(SH_TZ).date())
             after = json.dumps(rolled_study, ensure_ascii=False, sort_keys=True, default=str)
             if before != after:
-                cfg["study"] = rolled_study
+                sync_study(cfg, rolled_study)
                 row.life_config = cfg
                 flag_modified(row, "life_config")
                 rolled = True
@@ -1041,13 +1095,21 @@ async def post_goal_chat(
 
     try:
         asst = await goal_chat(
-            session, goal, body.content, body.session_id, confirm=body.confirm, confirm_question=body.confirm_question
+            session,
+            goal,
+            body.content,
+            body.session_id,
+            confirm=body.confirm,
+            confirm_question=body.confirm_question,
+            marker=body.marker,
+            answers=[item.model_dump() for item in body.answers] if body.answers else None,
         )
-        await _queue_learn_checklist(session, goal, background_tasks)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     except DeepSeekNotConfiguredError as exc:
         raise HTTPException(503, str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(502, f"对话失败（DeepSeek）：{exc}") from exc
+        raise HTTPException(502, public_error(exc)[1]) from exc
     return ChatMessageOut(
         id=asst.id,
         goal_id=asst.goal_id,
@@ -1078,57 +1140,23 @@ async def post_goal_chat_stream(
     session: AsyncSession = Depends(get_session),
     user: UserRow = Depends(require_user),
 ) -> StreamingResponse:
-    """边生成边把片段推给页面，不等整段写完再一次性返回。"""
+    """先推送工具进度，再输出已验证的文档或流式聊天片段。"""
     goal = await _owned_goal(goal_id, session, user)
-    from goalos.llm.deepseek import DeepSeekNotConfiguredError
     from goalos.services.goal_chat import chat as goal_chat
 
-    queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    async def run(tid, emit):
+        async def delta(text):
+            emit({"type": "reset"} if text == "\0" else {"type": "delta", "text": text})
 
-    async def on_delta(text: str) -> None:
-        if text == "\0":
-            await queue.put({"type": "reset"})
-            return
-        await queue.put({"type": "delta", "text": text})
+        asst = await goal_chat(
+            session, goal, body.content, body.session_id, on_delta=delta,
+            confirm=body.confirm, confirm_question=body.confirm_question, marker=body.marker,
+            answers=[item.model_dump() for item in body.answers] if body.answers else None,
+            request_trace_id=tid,
+        )
+        return {"message": _message_out(asst)}
 
-    async def run() -> None:
-        try:
-            asst = await goal_chat(
-                session,
-                goal,
-                body.content,
-                body.session_id,
-                on_delta=on_delta,
-                confirm=body.confirm,
-                confirm_question=body.confirm_question,
-            )
-            await _queue_learn_checklist(session, goal, background_tasks)
-            await queue.put({"type": "done", "message": _message_out(asst)})
-        except DeepSeekNotConfiguredError as exc:
-            await queue.put({"type": "error", "message": str(exc)})
-        except Exception as exc:  # noqa: BLE001
-            await queue.put({"type": "error", "message": f"对话失败（DeepSeek）：{exc}"})
-        finally:
-            await queue.put(None)
-
-    task = asyncio.create_task(run())
-
-    async def gen():
-        try:
-            while True:
-                item = await queue.get()
-                if item is None:
-                    break
-                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
-        finally:
-            if not task.done():
-                await task
-
-    return StreamingResponse(
-        gen(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
-    )
+    return stream_response(run)
 
 
 @app.delete("/api/goals/{goal_id}/chat")
@@ -1219,6 +1247,8 @@ async def update_goal(
         from goalos.services.cadence import normalize_schedule_anchor_input
 
         incoming = dict(data.pop("life_config") or {})
+        for internal in ("delivery", "interrupts", "interrupts_ready", "document", "intake_call", "execution_error", "intake_steps", "intake_trace", "pending_revision", "pending_title", "auto_title"):
+            incoming.pop(internal, None)
         if "schedule_anchor" in incoming:
             norm = normalize_schedule_anchor_input(
                 str(incoming["schedule_anchor"]) if incoming["schedule_anchor"] is not None else None
@@ -1232,6 +1262,8 @@ async def update_goal(
         merged = strip_inbox_keep({**(row.life_config or {}), **incoming})
         row.life_config = merged
         flag_modified(row, "life_config")
+    if data.get("title") and data["title"] != row.title:
+        row.life_config = {**(row.life_config or {}), "auto_title": False}
     for k, v in data.items():
         setattr(row, k, v)
     if (row.kind or "") == "learn_tech":
@@ -1267,7 +1299,7 @@ async def update_goal(
             try:
                 specs = await propose_week_specs(row, get_deepseek_client())
                 fresh = build_study_plan(row, today=datetime.now(SH_TZ).date(), specs=specs)
-                cfg["study"] = fresh
+                sync_study(cfg, fresh)
                 row.life_config = cfg
                 flag_modified(row, "life_config")
                 if fresh.get("title"):
@@ -1280,7 +1312,7 @@ async def update_goal(
             study["title"] = row.title
             study["tech"] = prefs.get("goal_text") or study.get("tech")
             study["theme"] = prefs.get("goal_theme") or study.get("theme")
-            cfg["study"] = study
+            sync_study(cfg, study)
             row.life_config = cfg
             flag_modified(row, "life_config")
     row.updated_at = datetime.now(timezone.utc)
@@ -1408,6 +1440,29 @@ async def start_goal(
     return out
 
 
+@app.post("/api/goals/{goal_id}/delivery", response_model=GoalOut)
+async def set_delivery(
+    goal_id: str,
+    body: dict[str, Any],
+    session: AsyncSession = Depends(get_session),
+    user: UserRow = Depends(require_user),
+) -> GoalOut:
+    """开启或关闭按周期主动发送。关闭后侧边栏计划收起。"""
+    row = await _owned_goal(goal_id, session, user)
+    from goalos.life_goals.delivery import configure_delivery
+    from goalos.services.mailer import _notify_address
+
+    await session.refresh(row, with_for_update=True)
+    try:
+        configure_delivery(row, body.get("enabled"), body.get("channel"),
+                           mail_ready=mail_enabled_for(user.preferences) and bool(_notify_address(user, row)))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    await session.commit()
+    await session.refresh(row)
+    return _goal_out(row)
+
+
 @app.post("/api/goals/{goal_id}/pause", response_model=GoalOut)
 async def pause_goal(
     goal_id: str,
@@ -1514,6 +1569,7 @@ async def answer_clarifications(
     answers = body.get("answers") or {}
     if not isinstance(answers, dict):
         raise HTTPException(400, "answers 须为对象（问题→回答）")
+    await session.refresh(row, with_for_update=True)
     if body.get("weekly_hours") is not None:
         try:
             row.weekly_hours = float(body["weekly_hours"])
@@ -1524,18 +1580,18 @@ async def answer_clarifications(
     note = body.get("note")
     answer_text = "；".join(f"{k}: {v}" for k, v in answers.items()) if answers else ""
     extra = "\n".join(x for x in (note, answer_text) if x)
-    from goalos.life_goals.clarify import apply_confirmed
-
-    cfg = dict(row.life_config or {})
-    prefs = dict(cfg.get("preferences") or {})
-    desc = row.description or ""
-    for key, value in answers.items():
-        prefs, desc = apply_confirmed(prefs, desc, str(key), str(value))
-    row.description = desc
-    if prefs:
-        cfg["preferences"] = prefs
-        row.life_config = cfg
-        flag_modified(row, "life_config")
+    from goalos.life_goals.interrupts import apply_interrupt_answers
+    try:
+        apply_interrupt_answers(row, [(str(k), str(v)) for k, v in answers.items()])
+        from goalos.memory.layers import remember_preferences
+        await remember_preferences(session, row)
+        if not row.clarifying_questions:
+            for task in (await session.execute(select(TaskRow).where(
+                TaskRow.goal_id == row.id, TaskRow.status == "WAITING_USER"
+            ))).scalars():
+                task.status = "READY"
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     if extra:
         row.background = ((row.background or "") + f"\n\nUser answers:\n{extra}").strip()
         # 写入任务专属 Memory，便于长期对话使用
@@ -1549,8 +1605,6 @@ async def answer_clarifications(
             importance=0.85,
             namespace=ns,
         )
-    row.clarifying_questions = []
-    row.status = GoalStatus.DRAFT.value
     await session.commit()
     await session.refresh(row)
     return _goal_out(row)
@@ -1709,7 +1763,7 @@ async def list_inbox_results(
 ) -> list[LifeResultOut]:
     rows = (
         await session.execute(
-            select(LifeResultRow)
+            select(LifeResultRow).where(LifeResultRow.kind != "email_only")
             .options(
                 load_only(
                     LifeResultRow.id,
@@ -1739,7 +1793,7 @@ async def get_inbox_result(
     user: UserRow = Depends(require_user),
 ) -> LifeResultOut:
     row = await session.get(LifeResultRow, result_id)
-    if not row or row.user_id != user.id:
+    if not row or row.kind == "email_only" or row.user_id != user.id:
         raise HTTPException(404, "结果不存在")
     titles = await _goal_titles_map(session, [row.goal_id])
     return _result_out(row, goal_title=titles.get(row.goal_id) or None)
@@ -1752,7 +1806,7 @@ async def mark_inbox_result_read(
     user: UserRow = Depends(require_user),
 ) -> LifeResultOut:
     row = await session.get(LifeResultRow, result_id)
-    if not row or row.user_id != user.id:
+    if not row or row.kind == "email_only" or row.user_id != user.id:
         raise HTTPException(404, "结果不存在")
     if row.read_at is None:
         row.read_at = datetime.now(timezone.utc)
@@ -1769,7 +1823,7 @@ async def delete_inbox_result(
     user: UserRow = Depends(require_user),
 ) -> dict[str, Any]:
     row = await session.get(LifeResultRow, result_id)
-    if not row or row.user_id != user.id:
+    if not row or row.kind == "email_only" or row.user_id != user.id:
         raise HTTPException(404, "结果不存在")
     await session.delete(row)
     await session.commit()
@@ -1785,7 +1839,7 @@ async def batch_delete_inbox_results(
     deleted = 0
     for rid in body.ids or []:
         row = await session.get(LifeResultRow, rid)
-        if row and row.user_id == user.id:
+        if row and row.kind != "email_only" and row.user_id == user.id:
             await session.delete(row)
             deleted += 1
     await session.commit()
@@ -1801,7 +1855,7 @@ async def list_goal_results(
     await _owned_goal(goal_id, session, user)
     rows = (
         await session.execute(
-            select(LifeResultRow)
+            select(LifeResultRow).where(LifeResultRow.kind != "email_only")
             .where(LifeResultRow.goal_id == goal_id)
             .order_by(LifeResultRow.created_at.desc())
             .limit(5)
@@ -1844,102 +1898,6 @@ async def _produce_chat_inbox_job(goal_id: str, user_id: str, brief: str) -> Non
             await session.commit()
 
 
-async def _queue_learn_checklist(session: AsyncSession, goal: GoalRow, background_tasks: BackgroundTasks) -> None:
-    """必填项还没确认时不生成清单；确认之后才排队。"""
-    if (goal.kind or "") != "learn_tech":
-        return
-    cfg = dict(goal.life_config or {})
-    if goal.clarifying_questions:
-        job = cfg.get("study_job") if isinstance(cfg.get("study_job"), dict) else {}
-        if job.get("status") != "held":
-            cfg["study_job"] = {"status": "held", "reason": "waiting for required fields"}
-            goal.life_config = cfg
-            flag_modified(goal, "life_config")
-            await session.commit()
-        return
-    study = cfg.get("study") if isinstance(cfg.get("study"), dict) else None
-    if isinstance(study, dict) and study.get("weeks"):
-        return
-    job = cfg.get("study_job") if isinstance(cfg.get("study_job"), dict) else {}
-    if job.get("status") == "running":
-        return
-    cfg["study_job"] = {"status": "running", "started_at": datetime.now(timezone.utc).isoformat()}
-    goal.life_config = cfg
-    flag_modified(goal, "life_config")
-    await session.commit()
-    background_tasks.add_task(_learn_checklist_job, goal.id)
-
-
-async def _learn_checklist_job(goal_id: str) -> None:
-    """创建后在后台生成任务名和每周清单，不占用创建请求。"""
-    import logging
-
-    from goalos.db.base import SessionLocal
-    from goalos.life_goals.learn_pipeline import ensure_study, long_goal_title, prepare_long_goal_prefs
-    from goalos.llm.deepseek import get_deepseek_client
-
-    log = logging.getLogger("goalos.learn")
-    async with SessionLocal() as session:
-        goal = await session.get(GoalRow, goal_id)
-        if not goal:
-            return
-        if goal.clarifying_questions:
-            cfg = dict(goal.life_config or {})
-            cfg["study_job"] = {"status": "held", "reason": "waiting for required fields"}
-            goal.life_config = cfg
-            flag_modified(goal, "life_config")
-            await session.commit()
-            return
-        cfg = dict(goal.life_config or {})
-        try:
-            prefs = cfg.get("preferences") if isinstance(cfg.get("preferences"), dict) else {}
-            prefs = await prepare_long_goal_prefs(dict(prefs), get_deepseek_client())
-            cfg["preferences"] = prefs
-            goal.life_config = cfg
-            goal.title = long_goal_title(prefs, fallback=goal.title)
-            study = None
-            last_exc: Exception | None = None
-            client = get_deepseek_client()
-            for _ in range(2):
-                try:
-                    study = await ensure_study(goal, client)
-                    last_exc = None
-                    break
-                except Exception as exc:  # noqa: BLE001
-                    last_exc = exc
-                    log.warning("learn checklist attempt failed goal=%s err=%s", goal_id, exc)
-            if study is None:
-                raise last_exc or RuntimeError("任务清单没有生成")
-            cfg = dict(goal.life_config or {})
-            cfg["preferences"] = prefs
-            cfg["study"] = study
-            if study.get("title"):
-                goal.title = str(study["title"])
-            cfg["study_job"] = {
-                "status": "ready",
-                "finished_at": datetime.now(timezone.utc).isoformat(),
-            }
-            goal.life_config = cfg
-            flag_modified(goal, "life_config")
-            goal.updated_at = datetime.now(timezone.utc)
-            await session.commit()
-            log.info("learn checklist ready goal=%s", goal_id)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("learn checklist failed goal=%s err=%s", goal_id, exc)
-            goal = await session.get(GoalRow, goal_id)
-            if not goal:
-                return
-            cfg = dict(goal.life_config or {})
-            cfg["study_job"] = {
-                "status": "failed",
-                "error": str(exc)[:180],
-                "finished_at": datetime.now(timezone.utc).isoformat(),
-            }
-            goal.life_config = cfg
-            flag_modified(goal, "life_config")
-            await session.commit()
-
-
 async def _produce_goal_result_job(goal_id: str, user_id: str, source: str = "manual") -> None:
     """后台生成：schedule 按积压周期窗补发多份；manual 单期；同日期范围不重复。"""
     from goalos.db.base import SessionLocal
@@ -1955,13 +1913,13 @@ async def _produce_goal_result_job(goal_id: str, user_id: str, source: str = "ma
             if src == "plan":
                 from goalos.services.occasion import save_occasion_plan
 
-                await save_occasion_plan(session, goal)
+                await asyncio.wait_for(save_occasion_plan(session, goal), 150)
                 produced = 1
             elif src == "schedule":
-                rows = await produce_due_catchup(session, goal, user_id)
+                rows = await asyncio.wait_for(produce_due_catchup(session, goal, user_id), 240)
                 produced = len(rows)
             else:
-                row = await produce_period_result(session, goal, user_id, source="manual")
+                row = await asyncio.wait_for(produce_period_result(session, goal, user_id, source="manual"), 150)
                 produced = 1 if row is not None else 0
                 skipped = row is None
             goal = (await session.execute(select(GoalRow).where(GoalRow.id == goal_id))).scalar_one_or_none()
@@ -1978,14 +1936,15 @@ async def _produce_goal_result_job(goal_id: str, user_id: str, source: str = "ma
                 flag_modified(goal, "life_config")
                 await session.commit()
         except Exception as exc:  # noqa: BLE001
-            goal = (await session.execute(select(GoalRow).where(GoalRow.id == goal_id))).scalar_one_or_none()
+            await session.rollback()
+            goal = await session.get(GoalRow, goal_id)
             if goal:
                 cfg = dict(goal.life_config or {})
                 cfg["produce_job"] = {
                     "status": "failed",
                     "source": src,
                     "finished_at": datetime.now(timezone.utc).isoformat(),
-                    "error": str(exc)[:500],
+                    "error": public_error(exc)[1],
                 }
                 goal.life_config = cfg
                 flag_modified(goal, "life_config")
@@ -2008,11 +1967,15 @@ async def produce_goal_result(
     from goalos.services.cadence import clear_stale_produce_job, is_produce_job_running
 
     goal = await _owned_goal(goal_id, session, user)
+    if goal.clarifying_questions:
+        return {"ok": False, "status": "waiting_user", "message": "还有参数没确认，确认后才能生成。"}
     src = (body.source if body else "manual") or "manual"
     if (goal.kind or "") in ("trip_plan", "dining_reco"):
         src = "plan"
     elif src not in ("manual", "schedule"):
         src = "manual"
+    if src == "schedule" and not (goal.life_config or {}).get("delivery", {}).get("enabled"):
+        raise HTTPException(409, "请先选择周期推送渠道")
     if src in ("manual", "plan") and goal.status not in (GoalStatus.ACTIVE.value, "RUNNING"):
         return {"ok": False, "status": "not_started", "message": "请先启动任务后再生成。"}
     cfg = dict(goal.life_config or {})
@@ -2053,6 +2016,7 @@ async def inbox_unread_count(
         .select_from(LifeResultRow)
         .where(
             LifeResultRow.user_id == user.id,
+            LifeResultRow.kind != "email_only",
             LifeResultRow.read_at.is_(None),
         )
     )
